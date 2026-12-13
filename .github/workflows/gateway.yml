@@ -1,6 +1,11 @@
 name: Gateway
 on:
   workflow_dispatch:
+    inputs:
+      soak:
+        description: Run 10000 new connections through the two WireGuard peers
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: &inputs
@@ -75,7 +80,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config openssl procps file
           scripts/tools.sh test
           scripts/upstream.sh amd64 "$RUNNER_TEMP/worker"
-      - run: |
+      - name: Check Rust and exercise live WireGuard tunnels
+        env:
+          WIREPIVOT_PAIRS: ${{ inputs.soak && '5000' || '12' }}
+        run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           WIREPROXY="$RUNNER_TEMP/worker/wireproxy" TEST_BROWSER=1 scripts/coverage.sh

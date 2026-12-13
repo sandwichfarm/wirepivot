@@ -594,3 +594,37 @@ fn invalid_local_files_and_routes() {
     cfg.exits[0].socks = "127.0.0.1:1111".into();
     assert!(cfg.validate().is_err());
 }
+
+#[tokio::test]
+async fn client_disappears_between_handshake_phases() {
+    // Limit the server's reply buffer to the method selection, then close
+    // the reader while the server is reporting the next result.
+    for (frame, secret) in [
+        (&b"\x05\x01\x02\x01\x01u\x01p"[..], Some("u:p")),
+        (&b"\x05\x01\x00\x05\x03\x00\x01"[..], None),
+    ] {
+        let (mut client, mut sock) = duplex(2);
+        let task = tokio::spawn(async move {
+            client.write_all(frame).await.unwrap();
+        });
+        assert!(handshake(&mut sock, secret).await.is_err());
+        task.await.unwrap();
+    }
+    // A real socket can fail with an I/O error instead of returning EOF.
+    struct Reset;
+    impl tokio::io::AsyncRead for Reset {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+    let mut stream = tokio::io::join((&b"CONNE"[..]).chain(Reset), tokio::io::sink());
+    let error = handshake(&mut stream, None).await.err().unwrap();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
+}
