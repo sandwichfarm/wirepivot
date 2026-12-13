@@ -630,3 +630,55 @@ async fn client_disappears_between_handshake_phases() {
         std::io::ErrorKind::ConnectionReset
     );
 }
+
+#[test]
+fn client_endpoints() {
+    use wirepivot::endpoint::{automatic, valid};
+    let v4 = "192.0.2.10".parse().unwrap();
+    let v6 = "2001:db8::1".parse().unwrap();
+    let wildcard = "0.0.0.0:1080".parse().unwrap();
+    let fixed = "127.0.0.1:1080".parse().unwrap();
+    assert_eq!(automatic(fixed, &[v4]), Some(fixed));
+    assert_eq!(automatic(wildcard, &[v6]), None);
+    assert_eq!(
+        automatic(wildcard, &[v4, v6]),
+        Some("192.0.2.10:1080".parse().unwrap())
+    );
+    assert_eq!(
+        automatic(wildcard, &[v4, "198.51.100.5".parse().unwrap()]),
+        None
+    );
+    assert_eq!(
+        automatic("[::]:9999".parse().unwrap(), &[v4, v6]),
+        Some("[2001:db8::1]:9999".parse().unwrap())
+    );
+    for s in [
+        "",
+        "proxy:1080",
+        "proxy-1.example.org:3128",
+        "203.0.113.42:1234",
+        "[2001:db8::1]:65535",
+    ] {
+        assert!(valid(s), "{s}");
+    }
+    for s in [
+        "proxy",
+        "0.0.0.0:1080",
+        "[::]:1080",
+        "[ff02::1]:1080",
+        "1.2.3.400:1",
+        "example:0",
+        "a:65536",
+        "b:-1",
+        "a..c:123",
+        "-bad:80",
+        "::1:80",
+        "user:pass@proxy:1080",
+        "socks5://proxy:1080",
+        "proxy:1080/path",
+        "proxy :1080",
+        "*:1080",
+    ] {
+        assert!(!valid(s), "{s}");
+    }
+}

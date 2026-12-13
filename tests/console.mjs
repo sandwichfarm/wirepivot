@@ -21,6 +21,15 @@ try {
   await page.locator("input").fill("sample-local-admin-token-for-testing-only");
   await click("Sign in");
   await visible("Gateway overview");
+  await click("Edit client endpoint");
+  await visible("The listener accepts only local connections");
+  await page.getByLabel("Client address").fill("proxy.example.org:3128");
+  await click("Save endpoint");
+  await visible("proxy.example.org:3128");
+  await click("Edit client endpoint");
+  await click("Use automatic");
+  await click("Save endpoint");
+  await visible("Client endpoint updated");
   await click("15m");
   await click("24h");
   await click("1h");

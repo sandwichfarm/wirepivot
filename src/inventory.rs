@@ -87,6 +87,8 @@ impl Edit {
 pub struct Saved {
     #[serde(flatten)]
     pub policy: Policy,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_endpoint: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub web_exits: Vec<Definition>,
 }
@@ -98,6 +100,10 @@ impl Saved {
         let saved: Self = serde_json::from_str(&config::read_limit(file, true, MAX_STATE)?)
             .map_err(|_| anyhow::anyhow!("invalid admin state"))?;
         saved.policy.validate(&saved.policy.order)?;
+        ensure!(
+            crate::endpoint::valid(&saved.client_endpoint),
+            "invalid client endpoint"
+        );
         Ok(Some(saved))
     }
     pub fn persist(&self, file: &Path) -> Result<()> {
@@ -114,14 +120,23 @@ impl Saved {
 pub struct Inventory {
     pub service: Arc<Gateway>,
     pub web: Vec<Definition>,
+    pub client_endpoint: Mutex<String>,
     // Managed workers need these same private paths when supervised and restarted.
     _files: Vec<NamedTempFile>,
 }
 impl Inventory {
+    pub fn saved(&self, policy: Policy) -> Saved {
+        Saved {
+            policy,
+            web_exits: self.web.clone(),
+            client_endpoint: self.client_endpoint.lock().unwrap().clone(),
+        }
+    }
+
     pub async fn prepare(mut cfg: Settings, saved: Option<Saved>) -> Result<Arc<Self>> {
-        let (policy, web) = match saved {
-            Some(data) => (Some(data.policy), data.web_exits),
-            None => (None, Vec::new()),
+        let (policy, web, client_endpoint) = match saved {
+            Some(data) => (Some(data.policy), data.web_exits, data.client_endpoint),
+            None => (None, Vec::new(), String::new()),
         };
         let mut files = Vec::new();
         if cfg.admin.as_ref().is_some_and(|a| a.web_exits) {
@@ -191,6 +206,7 @@ impl Inventory {
             service,
             web,
             _files: files,
+            client_endpoint: Mutex::new(client_endpoint),
         }))
     }
 }

@@ -2,6 +2,11 @@ const now = 1789396200;
 const ids = ["ams-01", "fra-02", "hel-03", "lon-04"];
 export const data = {
   endpoint: "127.0.0.1:1080",
+  listen: "127.0.0.1:1080",
+  loopback: true,
+  local_ips: ["192.0.2.10"],
+  automatic_endpoint: "127.0.0.1:1080",
+  client_endpoint: "",
   now,
   uptime: 1058400,
   mbps: 86.4,

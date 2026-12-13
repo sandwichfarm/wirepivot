@@ -394,6 +394,9 @@ wg_config="{client}"
     original = request()["policy"]
     request("policy", dict(original, policy="random"), 500)
     assert request()["policy"] == original
+    address_change = {"previous": "", "value": "proxy.example.org:3128"}
+    request("endpoint", address_change, 500)
+    assert request()["client_endpoint"] == ""
     state.rmdir()
     check_admin("/readyz", 200)
     check_admin("/api/status", 403, {"Origin": "https://elsewhere.invalid"})
@@ -520,6 +523,17 @@ wg_config="{client}"
     edit("add", 500, exit=remote)
     state.rmdir()
     assert request()["exits"] == []
+    before = request()
+    assert before["listen"] == before["automatic_endpoint"] == f"{HOST}:{proxy}"
+    assert before["loopback"] and isinstance(before["local_ips"], list)
+    request("endpoint", address_change, 401, "wrong")
+    request("endpoint", dict(address_change, value="bad"), 422)
+    request("endpoint", address_change)
+    request("endpoint", address_change, 409)
+    after = request()
+    assert after["policy"] == before["policy"]
+    assert after["listen"] == before["listen"]
+    assert after["endpoint"] == after["client_endpoint"] == address_change["value"]
     # A worker with no credentials must offer only the no-auth method.
     with socket.socket() as upstream:
         upstream.bind((HOST, 0))
@@ -566,6 +580,9 @@ wg_config="{client}"
     cfg.write_text(startup)
     service = launch(BIN, "serve", str(cfg))
     until(lambda: len(request()["exits"]) == 3)
+    assert request()["endpoint"] == address_change["value"]
+    request("endpoint", {"previous": address_change["value"], "value": ""})
+    assert request()["endpoint"] == before["listen"]
     assert request()["policy"]["disabled"] == ["external"]
     assert request()["exits"][0]["web_socks"] is None
     edit("remove", 422, id="fixed")

@@ -122,6 +122,23 @@ function pack() {
 let timer,
   epoch = 0;
 const editor = ref(null);
+const endpointDraft = ref(null);
+function editEndpoint() {
+  const value = snapshot.value.client_endpoint;
+  endpointDraft.value = { previous: value, value };
+  error.value = notice.value = "";
+}
+async function saveEndpoint() {
+  const { previous, value } = endpointDraft.value;
+  if (await sync("endpoint", { previous, value })) {
+    endpointDraft.value = null;
+    copied.value = false;
+    notice.value = "Client endpoint updated.";
+  } else {
+    // Refresh the stored value after a conflict without losing the draft.
+    await sync();
+  }
+}
 function editExit(
   action,
   source = {
@@ -160,6 +177,7 @@ async function applyExit() {
   }
 }
 function signOut() {
+  endpointDraft.value = null;
   editor.value = null;
   epoch++;
   clearInterval(timer);
@@ -187,6 +205,14 @@ async function request(path, data) {
   if (path === "exits" && r.status === 422)
     throw Error(
       "Check the exit ID, SOCKS address and credentials or profile. IDs, addresses and WireGuard keys must be unique.",
+    );
+  if (path === "endpoint" && r.status === 422)
+    throw Error(
+      "Enter a hostname or IP and port, such as proxy.example.org:1080.",
+    );
+  if (path === "endpoint" && r.status === 409)
+    throw Error(
+      "The client endpoint changed elsewhere. Cancel and reopen the editor to review it.",
     );
   if (!r.ok)
     throw Error(
@@ -239,13 +265,18 @@ async function sync(action, body) {
     timer = setInterval(() => sync(), 5000);
     return true;
   } catch (e) {
-    if (session === epoch) error.value = e.message;
+    if (session === epoch) {
+      if (action === "endpoint" && endpointDraft.value)
+        endpointDraft.value.error = e.message;
+      else error.value = e.message;
+    }
   } finally {
     checking.value = false;
   }
 }
 onUnmounted(() => clearInterval(timer));
 function go(name) {
+  endpointDraft.value = null;
   editor.value = null;
   error.value = "";
   page.value = name;
@@ -460,13 +491,40 @@ async function copy() {
           <h1>
             {{ page === "Overview" ? "Gateway overview" : page }}
           </h1>
-          <div v-if="page === 'Overview'" class="sub">
-            <button class="plain copy" @click="copy" aria-label="Copy endpoint">
-              <code>{{ snapshot.endpoint }}</code><Check v-if="copied" /><Copy
-                v-else
-              /></button
-            ><span class="dot" />SOCKS5 &amp; HTTP CONNECT
-          </div>
+          <template v-if="page === 'Overview'">
+            <div class="sub endpoint">
+              <span>Client endpoint</span>
+              <button
+                v-if="snapshot.endpoint"
+                class="plain copy"
+                @click="copy"
+                aria-label="Copy endpoint"
+              >
+                <code>{{ snapshot.endpoint }}</code><Check v-if="copied" /><Copy
+                  v-else
+                />
+              </button>
+              <button
+                class="plain link"
+                @click="editEndpoint"
+                v-if="!endpointDraft"
+                aria-label="Edit client endpoint"
+              >
+                <Pencil />{{ snapshot.endpoint ? "Edit" : "Set address" }}
+              </button>
+              <span class="protocols">SOCKS5 &amp; HTTP CONNECT</span>
+            </div>
+            <div
+              v-if="snapshot.loopback && !endpointDraft"
+              class="sub endpoint"
+            >
+              <Info />Local connections only
+              <template v-if="snapshot.local_ips.length">
+                <span class="dot" />Detected IPs
+                <code>{{ snapshot.local_ips.join(", ") }}</code>
+              </template>
+            </div>
+          </template>
           <p v-else>
             {{
               page === "Exits"
@@ -502,6 +560,98 @@ async function copy() {
           >Revision {{ rev }}</code
         >
       </div>
+      <form
+        v-if="endpointDraft"
+        class="panel padded endpoint-editor"
+        @submit.prevent="saveEndpoint"
+      >
+        <h2>Client endpoint</h2>
+        <p>
+          Set the address clients copy for SOCKS5 and HTTP CONNECT. This leaves
+          the listener and port mappings unchanged.
+        </p>
+        <div class="addresses">
+          <div>
+            <small>Listen address</small><code>{{ snapshot.listen }}</code>
+          </div>
+          <div>
+            <small>Detected IPs</small
+            ><code>{{ snapshot.local_ips.join(", ") || "None detected" }}</code>
+          </div>
+        </div>
+        <div class="alert" v-if="snapshot.loopback">
+          <Info />The listener accepts only local connections. Remote clients
+          need a forwarder or a network listener.
+        </div>
+        <label for="client-address">Client address</label>
+        <input
+          id="client-address"
+          v-model.trim="endpointDraft.value"
+          @input="endpointDraft.error = ''"
+          :placeholder="snapshot.automatic_endpoint || 'proxy.example.org:1080'"
+          autocomplete="off"
+          spellcheck="false"
+          aria-describedby="endpoint-help"
+        />
+        <small id="endpoint-help"
+          >Enter a hostname or IP and port. Leave blank for automatic selection.
+          <template v-if="!snapshot.automatic_endpoint"
+            >No single local address matches the listener.</template
+          >
+        </small>
+        <details>
+          <summary>How do I connect from another device?</summary>
+          <ol>
+            <li>
+              Configure <code>listen</code> on a network interface, set
+              <code>client_auth</code> and restrict <code>clients</code> to
+              trusted addresses. Restart the gateway.
+            </li>
+            <li>
+              For containers on the same network, use the service name and
+              internal port. For LAN access, publish the proxy port on the
+              host’s LAN interface and restrict access to trusted devices.
+            </li>
+            <li>
+              Save the address and port reachable from the client here. Once an
+              exit is healthy, test the proxy from that device with its client
+              credentials.
+            </li>
+          </ol>
+        </details>
+        <div class="alert error" role="alert" v-if="endpointDraft.error">
+          {{ endpointDraft.error }}
+        </div>
+        <div class="flex">
+          <button
+            type="button"
+            class="plain link"
+            :disabled="checking || !endpointDraft.value"
+            @click="
+              endpointDraft.value = '';
+              endpointDraft.error = '';
+            "
+          >
+            <RotateCcw />Use automatic
+          </button>
+          <button
+            type="button"
+            class="right"
+            :disabled="checking"
+            @click="endpointDraft = null"
+          >
+            Cancel
+          </button>
+          <button
+            class="primary"
+            :disabled="
+              checking || endpointDraft.value === endpointDraft.previous
+            "
+          >
+            Save endpoint
+          </button>
+        </div>
+      </form>
       <div v-if="notice" role="status" class="alert ok">
         <CheckCircle2 />{{ notice
         }}<button
