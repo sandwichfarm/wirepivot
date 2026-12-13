@@ -1,0 +1,278 @@
+"""Local two-peer WireGuard lab. Only synthetic identities, no external traffic."""
+import base64
+import concurrent.futures
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import socketserver
+import ssl
+import subprocess as sp
+import tempfile
+import threading
+import time
+
+SSL=os.environ.get('OPENSSL','openssl')
+WP=os.environ.get('WIREPROXY','wireproxy')
+BIN=os.environ.get('WIREPIVOT','target/debug/wirepivot')
+HOST='127.0.0.1'
+IP='10.88.0.1'
+TOKEN='sample-local-admin-token-for-testing-only'
+
+def port(kind=socket.SOCK_STREAM):
+    with socket.socket(type=kind) as s:
+        s.bind((HOST,0))
+        return s.getsockname()[1]
+
+def keypair():
+    key=sp.check_output([SSL,'genpkey','-algorithm','X25519','-outform','DER'])
+    pub=sp.check_output([SSL,'pkey','-inform','DER','-pubout','-outform','DER'],input=key)
+    return [base64.b64encode(k[-32:]).decode() for k in (key,pub)]
+
+def issue(tmp):
+    ca=tmp/'ca.pem'
+    cert=tmp/'server.pem'
+    def run(*args):
+        sp.run([SSL,*args],check=True,cwd=tmp,stderr=sp.DEVNULL)
+    run('req','-x509','-newkey','rsa:2048','-nodes','-subj','/CN=lab','-days','1','-keyout','ca.key','-out','ca.pem','-addext','basicConstraints=critical,CA:TRUE')
+    run('req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=lab','-keyout','leaf.key','-out','leaf.csr')
+    (tmp/'extensions').write_text('subjectAltName=IP:'+IP+'\nextendedKeyUsage=serverAuth\n')
+    run('x509','-req','-in','leaf.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out','server.pem','-days','1','-extfile','extensions')
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert,tmp/'leaf.key')
+    return ctx,ca
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:proc.wait(4)
+        except sp.TimeoutExpired:proc.kill();proc.wait()
+
+class Origin(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(4)
+        if self.server.tls:
+            with self.server.tls.wrap_socket(self.connection,server_side=True) as conn:
+                conn.recv(4096)
+                conn.sendall(b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n')
+        else:
+            for data in self.rfile:
+                self.wfile.write(self.server.label+data)
+
+def until(check,timeout=22):
+    end=time.monotonic()+timeout
+    while time.monotonic()<end:
+        try:
+            if check():return
+        except (OSError,http.client.HTTPException):pass
+        time.sleep(.15)
+    raise AssertionError('condition timed out')
+
+def exercise(tmp,stack):
+    ctx,ca=issue(tmp)
+    proxy,api=port(),port()
+    token=tmp/'token'
+    token.write_text(TOKEN)
+    cfg=tmp/'wirepivot.toml'
+    config=f'''listen = "{HOST}:{proxy}"
+wireproxy = "{Path(WP).absolute()}"
+drain_seconds = 1
+clients = ["127.0.0.1/32"]
+allow_anonymous = true
+allow_private = ["{IP}/32"]
+probe_urls = ["https://{IP}:8443/ready"]
+probe_ca = "{ca}"
+[tuning]
+interval = 2
+timeout = 1
+[admin]
+listen = "{HOST}:{api}"
+token_file = "{token}"
+state_file = "{tmp}/state.json"
+'''
+    servers=[]
+    def launch(*args):
+        proc=sp.Popen(args,stderr=sp.DEVNULL if args[0]==WP else None)
+        stack.callback(stop,proc)
+        return proc
+    for name in ['a','b']:
+        priv,pub=keypair()
+        other,peer=keypair()
+        udp=port(socket.SOCK_DGRAM)
+        client=tmp/(name+'.conf')
+        client.write_text(f'''[Interface]
+Address = 10.88.0.2/32
+PrivateKey = {priv}
+DNS = {IP}
+[Peer]
+PublicKey = {peer}
+AllowedIPs = 0.0.0.0/0
+Endpoint = 127.0.0.1:{udp}
+''')
+        upstream=tmp/(name+'-peer.conf')
+        contents=f'''[Interface]
+Address = {IP}/32
+PrivateKey = {other}
+ListenPort = {udp}
+[Peer]
+PublicKey = {pub}
+AllowedIPs = 10.88.0.2/32
+'''
+        for listener,tls in [(8443,ctx),(8888,None)]:
+            srv=socketserver.ThreadingTCPServer((HOST,0),Origin)
+            srv.daemon_threads=True
+            srv.tls=tls
+            srv.label=name.encode()
+            stack.callback(srv.server_close)
+            stack.callback(srv.shutdown)
+            threading.Thread(target=srv.serve_forever,daemon=True).start()
+            contents+=f'''[TCPServerTunnel]
+ListenPort = {listener}
+Target = 127.0.0.1:{srv.server_address[1]}
+'''
+        upstream.write_text(contents)
+        servers.append(launch(WP,'-s','-c',str(upstream)))
+        config+=f'''[[exits]]
+id="{name}"
+socks="{HOST}:{port()}"
+wg_config="{client}"
+'''
+    cfg.write_text(config)
+    external=tmp/'external.toml'
+    auth=tmp/'login'
+    auth.write_text('client:fixture-password')
+    external.write_text(f'''listen = "{HOST}:{port()}"
+client_auth = "{auth}"
+clients = ["127.0.0.1/32"]
+probe_urls = ["https://{IP}/ready"]
+[[exits]]
+id="remote-1"
+socks="{HOST}:{port()}"
+auth_file="{auth}"
+''')
+    external_proc=launch(BIN,'serve',str(external))
+    time.sleep(.3)
+    external_proc.send_signal(signal.SIGINT)
+    assert external_proc.wait(5)==0
+    sp.run([BIN,'check',str(cfg)],check=True)
+    service=launch(BIN,'serve',str(cfg))
+    def request(path='status',data=None,code=200,token=TOKEN):
+        c=http.client.HTTPConnection(HOST,api,timeout=3)
+        c.request('POST' if data else 'GET','/api/'+path,json.dumps(data) if data else None,{'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+        r=c.getresponse()
+        b=r.read()
+        c.close()
+        assert r.status==code,(r.status,code)
+        return json.loads(b) if b else None
+    def ready(n):
+        def check():
+            assert service.poll() is None
+            return sum(e['state']=='Ready' for e in request()['exits'])==n
+        try:until(check)
+        except AssertionError:
+            print(request()['events'])
+            raise
+    def connect(http=False,fail=False):
+        s=socket.create_connection((HOST,proxy),timeout=7)
+        f=s.makefile('rb')
+        if http:
+            s.sendall(f'CONNECT {IP}:8888 HTTP/1.1\r\nHost: {IP}:8888\r\n\r\nhello\n'.encode())
+            assert b'200' in f.readline()
+            assert f.readline()==b'\r\n'
+        else:
+            s.sendall(b'\x05\x01\x00')
+            assert f.read(2)==b'\x05\x00'
+            s.sendall(b'\x05\x01\x00\x01'+socket.inet_aton(IP)+(8888).to_bytes(2,'big'))
+            reply=f.read(10)
+            assert reply[:2]==(b'\x05\x01' if fail else b'\x05\x00'),reply
+            if fail:s.close();return
+            s.sendall(b'hello\n')
+        answer=f.readline()
+        assert answer[1:]==b'hello\n',answer
+        return s,f,answer[:1]
+    def once(http=False):
+        s,f,x=connect(http)
+        s.close();f.close()
+        return x
+    def check_admin(path,code,headers=None):
+        c=http.client.HTTPConnection(HOST,api,timeout=3)
+        c.request('GET',path,headers=headers or {})
+        response=c.getresponse()
+        assert response.status==code
+        response.read()
+        c.close()
+    ready(2)
+    check_admin('/readyz',200)
+    check_admin('/api/status',403,{'Origin':'https://elsewhere.invalid'})
+    check_admin('/',403,{'Host':'example.org'})
+    for asset in ('/','/app.js','/app.css','/app.svg'): check_admin(asset,200)
+    request('change',{'action':'unknown','id':'a'},400)
+    request('change',{'action':'resume','id':'bad'},404)
+    request('change',{'action':'probe','id':'a'})
+    request('change',{'action':'probe'})
+    request('policy',dict(request()['policy'],disabled=['a','b']),422)
+    print('both tunnels ready',flush=True)
+    request(token='invalid',code=401)
+    if os.environ.get('TEST_BROWSER'):
+        sp.run(['node','tests/console.mjs',str(api)],check=True)
+    s,f,label=connect()
+    assert label==b'a' and once(True)==b'b'
+    with concurrent.futures.ThreadPoolExecutor(12) as executor:
+        labels=list(executor.map(once,[False,True]*12))
+        assert labels.count(b'a')==12
+    policy=request()['policy']
+    policy['policy']='random_time'
+    request('policy',policy)
+    assert once()==once()
+    assert request()['remaining'] is not None
+    policy=request()['policy']
+    policy['policy']='failover'
+    request('policy',policy)
+    request('policy',policy,409)
+    request('change',{'action':'drain','id':'b'})
+    request('change',{'action':'drain','id':'a'},409)
+    request('change',{'action':'resume','id':'b'})
+    request('change',{'action':'drain','id':'a'})
+    assert once()==b'b'
+    s.sendall(b'still open\n')
+    assert f.readline()==b'astill open\n'
+    s.close();f.close()
+    request('change',{'action':'resume','id':'a'})
+    # Force worker restart. The other process keeps serving.
+    killed=int(sp.check_output(['pgrep','-P',str(service.pid)]).split()[0])
+    os.kill(killed,signal.SIGKILL)
+    ready(1)
+    assert once() in [b'a',b'b']
+    ready(2)
+    stop(servers[0])
+    ready(1)
+    assert once()==b'b'
+    stop(servers[1])
+    ready(0)
+    check_admin('/readyz',503)
+    request('policy',request()['policy'],503)
+    connect(fail=True)
+    for _ in range(30):
+        c=http.client.HTTPConnection(HOST,api,timeout=3)
+        c.request('GET','/api/status')
+        result=c.getresponse()
+        c.close()
+        if result.status==429:break
+        assert result.status==401
+    assert result.status==429
+    children=sp.check_output(['pgrep','-P',str(service.pid)]).split()
+    stop(service)
+    assert service.returncode==0
+    def stopped():
+        return all(sp.run(['ps','-p',pid],stdout=sp.DEVNULL).returncode!=0 for pid in children)
+    until(stopped,3)
+    sp.run([BIN,'check',str(cfg)],check=True)
+    print('SOCKS5, CONNECT, concurrent streams, drain, policy persistence, outage passed')
+
+if __name__=='__main__':
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as d,contextlib.ExitStack() as stack:
+        exercise(Path(d),stack)

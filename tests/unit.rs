@@ -1,0 +1,445 @@
+use std::{
+    io::Write,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, duplex},
+    time::advance,
+};
+use wirepivot::{config::*, pool::*, protocol::*};
+
+fn pool(policy: Mode) -> Shared {
+    let order: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+    let workers = order
+        .iter()
+        .map(|id| Worker::new(id.clone(), String::new(), String::new(), false))
+        .collect();
+    let mut p = Pool::new(
+        Policy {
+            revision: 1,
+            policy,
+            order,
+            disabled: vec![],
+            tuning: Tuning {
+                min: 2,
+                max: 2,
+                passes: 1,
+                hold: 3,
+                ..Default::default()
+            },
+        },
+        workers,
+    );
+    for i in 0..3 {
+        p.observe(i, 0, Some(3), "fixture")
+    }
+    Arc::new(Mutex::new(p))
+}
+fn next(p: &Shared) -> usize {
+    Lease::acquire(p, None).unwrap().index
+}
+#[tokio::test(start_paused = true)]
+async fn policies_and_expiration() {
+    let p = pool(Mode::RoundRobin);
+    assert_eq!((next(&p), next(&p), next(&p), next(&p)), (0, 1, 2, 0));
+    p.lock().unwrap().policy.disabled.push("b".into());
+    assert_eq!(next(&p), 2);
+    p.lock().unwrap().drain(0, true).unwrap();
+    assert!(p.lock().unwrap().drain(2, true).is_err());
+    assert_eq!(next(&p), 2);
+    let p = pool(Mode::Random);
+    let mut last = next(&p);
+    for _ in 0..1000 {
+        let n = next(&p);
+        assert_ne!(n, last);
+        last = n
+    }
+    let p = pool(Mode::RandomTime);
+    let n = next(&p);
+    assert_eq!(next(&p), n);
+    p.lock().unwrap().policy.tuning.limit = 1;
+    let held = Lease::acquire(&p, None).unwrap();
+    assert_ne!(next(&p), n);
+    drop(held);
+    assert_eq!(next(&p), n);
+    advance(Duration::from_secs(2)).await;
+    let other = next(&p);
+    assert_ne!(other, n);
+    p.lock().unwrap().drain(other, true).unwrap();
+    assert_ne!(next(&p), other);
+    advance(Duration::from_secs(11)).await;
+    assert!(!p.lock().unwrap().available());
+    p.lock().unwrap().observe(n, 0, Some(1), "fresh");
+    assert_eq!(next(&p), n);
+    let p = pool(Mode::Failover);
+    assert_eq!(next(&p), 0);
+    p.lock().unwrap().observe(0, 0, None, "stopped");
+    assert_eq!(next(&p), 1);
+    p.lock().unwrap().observe(0, 0, Some(7), "stale");
+    assert_eq!(p.lock().unwrap().state(0), Health::Down);
+    p.lock().unwrap().observe(0, 1, Some(2), "back");
+    assert_eq!(next(&p), 1);
+    advance(Duration::from_secs(4)).await;
+    assert_eq!(next(&p), 0);
+    p.lock().unwrap().policy.tuning.total = 1;
+    let ticket = Lease::acquire(&p, None).unwrap();
+    assert!(Lease::acquire(&p, None).is_none());
+    drop(ticket);
+    assert_eq!(p.lock().unwrap().active, 0);
+}
+#[test]
+fn parallel_round_robin() {
+    let p = pool(Mode::RoundRobin);
+    let threads: Vec<_> = (0..12)
+        .map(|_| {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let mut hits = [0; 3];
+                for _ in 0..1200 {
+                    hits[next(&p)] += 1;
+                }
+                hits
+            })
+        })
+        .collect();
+    let mut total = [0; 3];
+    for t in threads {
+        let r = t.join().unwrap();
+        for i in 0..3 {
+            total[i] += r[i]
+        }
+    }
+    assert_eq!(total, [4800; 3]);
+}
+#[test]
+fn destinations() {
+    let mut acl = Access {
+        auth: None,
+        private: vec![],
+        domains: false,
+    };
+    let allowed = |s: &str, a: &Access| {
+        Target {
+            host: s.to_string(),
+            port: 443,
+        }
+        .allowed(a)
+    };
+    for target in [
+        "::1",
+        "fc00::1",
+        "fe80::2",
+        "::ffff:127.0.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "0.1.0.0",
+        "224.0.0.2",
+        "255.255.255.255",
+        "example.org",
+    ] {
+        assert!(!allowed(target, &acl), "{target}")
+    }
+    for target in ["1.1.1.1", "2606:4700:4700::1111"] {
+        assert!(allowed(target, &acl))
+    }
+    acl.domains = true;
+    assert!(allowed("cdn-2.example.org", &acl));
+    for bad in [
+        "127.1",
+        "foo..org",
+        "localhost",
+        "www.localhost",
+        "example/abc",
+        "-foo.bar",
+        "foo-",
+        "a\0b",
+        "a\nb",
+    ] {
+        assert!(!allowed(bad, &acl))
+    }
+    assert!(
+        !Target {
+            host: "1.2.3.4".into(),
+            port: 0
+        }
+        .allowed(&acl)
+    );
+}
+#[tokio::test]
+async fn client_frames() {
+    let (mut client, mut sock) = duplex(8192);
+    client
+        .write_all(b"\x05\x01\x02\x01\x01u\x01p\x05\x01\x00\x03\x03abc\x00\x50")
+        .await
+        .unwrap();
+    let req = handshake(&mut sock, Some("u:p")).await.unwrap();
+    assert_eq!(req.target.request(), b"\x05\x01\x00\x03\x03abc\x00\x50");
+    let mut auth = [0; 4];
+    client.read_exact(&mut auth).await.unwrap();
+    assert_eq!(auth, [5, 2, 1, 0]);
+    let mut buf = vec![5, 1, 0, 5, 1, 0, 4];
+    buf.extend([0; 16]);
+    buf.extend([0, 80]);
+    client.write_all(&buf).await.unwrap();
+    assert_eq!(
+        handshake(&mut sock, None).await.unwrap().target.request(),
+        buf[3..]
+    );
+    for bad in [
+        &b"\x05\x01\x00"[..],
+        b"\x05\x01\x02\x01\x01u\x01q",
+        b"CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n",
+    ] {
+        let (mut c, mut s) = duplex(1024);
+        c.write_all(bad).await.unwrap();
+        c.shutdown().await.unwrap();
+        assert!(handshake(&mut s, Some("u:p")).await.is_err());
+    }
+    for bad in [
+        &b"\x05\x01\x00\x05\x03\x00\x01"[..],
+        b"\x05\x01\x00\x05\x01\x00\x07",
+        b"CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\nContent-Length: 3\r\n\r\n",
+        b"CONNECT a:1 HTTP/1.1\r\nHost: b:1\r\n\r\n",
+    ] {
+        let (mut c, mut s) = duplex(1024);
+        c.write_all(bad).await.unwrap();
+        c.shutdown().await.unwrap();
+        assert!(handshake(&mut s, None).await.is_err());
+    }
+    client.write_all(b"CONNECT app:443 HTTP/1.1\r\nHost: app:443\r\nProxy-Authorization: Basic dTpw\r\n\r\nabc").await.unwrap();
+    assert_eq!(
+        handshake(&mut sock, Some("u:p")).await.unwrap().pending,
+        b"abc"
+    );
+    let mut ip = vec![5, 1, 0, 5, 1, 0, 1, 1, 1, 1, 1, 0, 80];
+    client.write_all(&ip).await.unwrap();
+    assert_eq!(
+        handshake(&mut sock, None).await.unwrap().target.host,
+        "1.1.1.1"
+    );
+    ip.clear();
+    reply(&mut sock, true, 0).await.unwrap();
+    reply(&mut sock, true, 2).await.unwrap();
+    reply(&mut sock, true, 1).await.unwrap();
+}
+#[test]
+fn configuration() {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    writeln!(f, "alice:long-password").unwrap();
+    assert_eq!(auth(f.path()).unwrap(), "alice:long-password");
+    assert!(Settings::load(f.path()).is_err());
+    assert!(networks(&["not-a-network".into()]).is_err());
+    let mut wg = tempfile::NamedTempFile::new().unwrap();
+    let simple = "\n[Interface]\nPrivateKey = test\nAddress = 10.1.0.1\nDNS = 10.0.0.1\n[Peer]\nAllowedIPs = 0.0.0.0/0";
+    writeln!(wg, "{simple}").unwrap();
+    assert_eq!(validate_wg(wg.path()).unwrap(), "test");
+    writeln!(wg, "PostUp = false").unwrap();
+    assert!(validate_wg(wg.path()).is_err());
+    let mut c:Settings=toml::from_str("listen = '127.0.0.1:1080'\nallow_anonymous=true\nprobe_urls=['https://example.org/']\n[[exits]]\nid='local'\nsocks='127.0.0.1:7890'").unwrap();
+    let mut p = c.validate().unwrap();
+    p.tuning.total = 0;
+    assert!(p.validate(&p.order).is_err());
+    c.exits[0].socks = "127.0.0.1:99999".into();
+    assert!(c.validate().is_err());
+    c.exits[0].socks = "remote:1080".into();
+    assert!(c.validate().is_err());
+    c.exits[0].auth_file = Some(f.path().to_owned());
+    c.validate().unwrap();
+    c.listen = "0.0.0.0:1080".parse().unwrap();
+    assert!(c.validate().is_err());
+    assert!(probe("http://insecure.test").is_err());
+}
+#[tokio::test]
+async fn retry_only_transport_failures() {
+    use tokio::net::{TcpListener, TcpStream};
+    use wirepivot::{gateway::Gateway, worker::Backend};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let config:Settings=toml::from_str(&format!("listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{unused}'\n[[exits]]\nid='b'\nsocks='{}'",socks.local_addr().unwrap())).unwrap();
+    let p = pool(Mode::RoundRobin);
+    p.lock().unwrap().policy.disabled.push("c".into());
+    let svc = Arc::new(Gateway {
+        pool: p.clone(),
+        access: Access {
+            auth: None,
+            private: vec![],
+            domains: false,
+        },
+        exits: vec![
+            Arc::new(Backend::prepare(&config, 0).await.unwrap()),
+            Arc::new(Backend::prepare(&config, 1).await.unwrap()),
+        ],
+        traffic: 0.into(),
+    });
+    let fake = tokio::spawn(async move {
+        let (mut socket, _) = socks.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        socket.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        socket.write_all(&[5, 0]).await.unwrap();
+        let mut cmd = [0; 10];
+        socket.read_exact(&mut cmd).await.unwrap();
+        assert_eq!(cmd, [5, 1, 0, 1, 1, 1, 1, 1, 0, 80]);
+        socket
+            .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+    });
+    for (addr, expected) in [("127.0.0.1", 403), ("1.1.1.1", 502)] {
+        let mut c = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (s, _) = listener.accept().await.unwrap();
+        c.write_all(format!("CONNECT {addr}:80 HTTP/1.1\r\nHost: {addr}:80\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        svc.serve(s).await.unwrap();
+        let mut r = String::new();
+        c.read_to_string(&mut r).await.unwrap();
+        assert!(r.starts_with(&format!("HTTP/1.1 {expected}")));
+    }
+    fake.await.unwrap();
+    let p = p.lock().unwrap();
+    assert_eq!(p.state(0), Health::Down);
+    assert_eq!(p.state(1), Health::Ready);
+    assert_eq!(p.active, 0);
+}
+#[tokio::test(start_paused = true)]
+async fn renewal() {
+    let mut counter = (tokio::time::Instant::now(), 30);
+    wirepivot::admin::reset_counter(&mut counter);
+    assert_eq!(counter.1, 30);
+    advance(Duration::from_secs(61)).await;
+    wirepivot::admin::reset_counter(&mut counter);
+    assert_eq!(counter.1, 0);
+    assert_eq!(
+        wirepivot::worker::restart_delay(32, Duration::from_secs(70)),
+        1
+    );
+    let (mut client, mut sock) = duplex(4);
+    let task = tokio::spawn(async move {
+        client
+            .write_all(b"CONNECT app:443 HTTP/1.1\r\nHost: app:443\r\nUser-Agent: fixture\r\n\r\n")
+            .await
+            .unwrap()
+    });
+    assert_eq!(handshake(&mut sock, None).await.unwrap().target.host, "app");
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_worker_and_slow_proxy() {
+    use tokio::net::{TcpListener, TcpStream};
+    use wirepivot::{gateway::Gateway, worker::Backend};
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("worker");
+    std::os::unix::fs::symlink("/usr/bin/true", &bin)
+        .or_else(|_| std::os::unix::fs::symlink("/bin/true", &bin))
+        .unwrap();
+    if !bin.exists() {
+        std::fs::remove_file(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/true", &bin).unwrap();
+    }
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings:Settings=toml::from_str(&format!("listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nwireproxy='{}'\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{}'\nwg_config='/tmp/mock.conf'",bin.display(),slow.local_addr().unwrap())).unwrap();
+    let worker = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let p = pool(Mode::Random);
+    let supervisor = tokio::spawn(worker.clone().supervise(p.clone(), 0));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while p.lock().unwrap().state(0) != Health::Down {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::remove_file(&bin).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while p.lock().unwrap().workers[0].generation < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await
+        }
+    })
+    .await
+    .unwrap();
+    supervisor.abort();
+    let p = pool(Mode::Failover);
+    {
+        let mut p = p.lock().unwrap();
+        p.policy.disabled = vec!["b".into(), "c".into()];
+        p.policy.tuning.budget = 1;
+    }
+    let g = Gateway {
+        pool: p,
+        exits: vec![worker],
+        access: Access {
+            auth: None,
+            private: vec![],
+            domains: false,
+        },
+        traffic: 0.into(),
+    };
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = TcpStream::connect(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    c.write_all(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
+        .await
+        .unwrap();
+    g.serve(server.accept().await.unwrap().0).await.unwrap();
+    let mut response = String::new();
+    c.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 502"));
+}
+#[tokio::test]
+async fn relay_preserves_early_payload_and_half_close() {
+    use tokio::net::{TcpListener, TcpStream};
+    use wirepivot::{gateway::Gateway, worker::Backend};
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings:Settings=toml::from_str(&format!("listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{}'",slow.local_addr().unwrap())).unwrap();
+    let worker = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let g = Gateway {
+        pool: pool(Mode::RoundRobin),
+        exits: vec![worker],
+        access: Access {
+            auth: None,
+            private: vec![],
+            domains: false,
+        },
+        traffic: 0.into(),
+    };
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = TcpStream::connect(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let socket = server.accept().await.unwrap().0;
+    let gateway = tokio::spawn(async move {
+        g.serve(socket).await.unwrap();
+        g.traffic.into_inner()
+    });
+    c.write_all(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\nhello")
+        .await
+        .unwrap();
+    c.shutdown().await.unwrap();
+    let mut backend = slow.accept().await.unwrap().0;
+    let r = handshake(&mut backend, None).await.unwrap();
+    assert_eq!(r.target.host, "1.1.1.1");
+    reply(&mut backend, false, 0).await.unwrap();
+    let mut body = Vec::new();
+    backend.read_to_end(&mut body).await.unwrap();
+    assert_eq!(body, b"hello");
+    backend.write_all(b"world").await.unwrap();
+    backend.shutdown().await.unwrap();
+    let mut data = String::new();
+    c.read_to_string(&mut data).await.unwrap();
+    assert_eq!(data, "HTTP/1.1 200 Connection Established\r\n\r\nworld");
+    assert_eq!(gateway.await.unwrap(), 10);
+}

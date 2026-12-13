@@ -1,0 +1,118 @@
+name: Gateway
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &inputs
+      - 'src/**'
+      - 'Cargo.*'
+      - 'admin/**'
+      - 'tests/unit.rs'
+      - 'tests/tunnels.py'
+      - 'tests/console.mjs'
+      - 'scripts/coverage.sh'
+      - 'scripts/tools.sh'
+      - 'scripts/release.sh'
+      - 'scripts/image.sh'
+      - 'scripts/inputs.sh'
+      - 'scripts/upstream.sh'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'examples/WIREPROXY-LICENSE'
+      - 'compose.yaml'
+      - 'package*.json'
+      - '.github/workflows/gateway.yml'
+  pull_request:
+    paths: *inputs
+
+permissions:
+  contents: read
+concurrency:
+  group: gateway-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, generic]
+    timeout-minutes: 30
+    outputs:
+      binary: ${{ steps.plan.outputs.binary }}
+      image: ${{ steps.plan.outputs.image }}
+      build: ${{ steps.plan.outputs.build }}
+      package: ${{ steps.plan.outputs.package }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        run: |
+          scripts/inputs.sh >> "$GITHUB_OUTPUT"
+          binary=$(scripts/inputs.sh | sed -n 's/^binary=//p')
+          image=$(scripts/inputs.sh | sed -n 's/^image=//p')
+          if ! git rev-parse --verify -q "refs/tags/build-$binary"; then echo 'build=true' >> "$GITHUB_OUTPUT"; fi
+          if ! git rev-parse --verify -q "refs/tags/image-$image"; then echo 'package=true' >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - run: |
+          npm ci
+          npm run admin
+          git diff --exit-code --stat admin/dist
+          npx playwright install --with-deps chromium
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.99.1
+          components: llvm-tools-preview,clippy,rustfmt
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config openssl procps file
+          scripts/tools.sh test
+          scripts/upstream.sh amd64 "$RUNNER_TEMP/worker"
+      - run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          WIREPROXY="$RUNNER_TEMP/worker/wireproxy" TEST_BROWSER=1 scripts/coverage.sh
+  release:
+    needs: verify
+    if: |
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      (needs.verify.outputs.build == 'true' || needs.verify.outputs.package == 'true')
+    runs-on: [self-hosted, generic]
+    timeout-minutes: 50
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: build-${{ needs.verify.outputs.binary }}
+      IMAGE: ${{ needs.verify.outputs.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config file xz-utils
+          scripts/tools.sh publish
+      - if: needs.verify.outputs.build == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.99.1
+      - if: needs.verify.outputs.build == 'true'
+        run: scripts/tools.sh build
+      - if: needs.verify.outputs.build == 'true'
+        run: scripts/release.sh
+      - if: needs.verify.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "wirepivot ${GITHUB_SHA:0:8}" --generate-notes packages/SHA256SUMS packages/wirepivot-*.tar.gz packages/dependencies-*.txt
+      - if: needs.verify.outputs.build != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --dir packages
+      - if: needs.verify.outputs.package == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/image.sh

@@ -1,0 +1,7 @@
+*
+!packages/
+!packages/*/
+!packages/*/wireproxy
+!packages/*/wirepivot
+!examples/
+!examples/WIREPROXY-LICENSE
