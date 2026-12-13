@@ -7,7 +7,10 @@ import assert from "node:assert/strict";
 import { data } from "./fixture.mjs";
 
 // Probe bins ignore stale results and preserve failures in a mixed minute.
-data.exits[1].worker.history.push([data.now - 7200, true], [data.now - 2400, true]);
+data.exits[1].worker.history.push(
+  [data.now - 7200, true],
+  [data.now - 2400, true],
+);
 const outDir = resolve("target/ui-coverage");
 const instrument = createInstrumenter({
   esModules: true,
@@ -74,6 +77,25 @@ await page.route("**/*", async (route) => {
     if (lastChange.action !== "probe")
       data.exits.find((e) => e.worker.id === lastChange.id).state =
         lastChange.action === "resume" ? "Ready" : "Draining";
+  }
+  if (path === "/api/exits") {
+    const { revision, change } = request.postDataJSON();
+    assert.equal(revision, data.policy.revision);
+    if (change.action === "remove")
+      data.exits = data.exits.filter((e) => e.worker.id !== change.id);
+    else {
+      const { id, city, country, socks, managed } = change.exit;
+      const item = {
+        worker: { id, city, country, managed, count: 0, ms: 0, history: [] },
+        state: "Warming",
+        health: "Warming",
+        web_socks: socks,
+      };
+      if (change.action === "add") data.exits.push(item);
+      else data.exits[data.exits.findIndex((e) => e.worker.id === id)] = item;
+    }
+    data.policy.order = data.exits.map((e) => e.worker.id);
+    data.policy.revision++;
   }
   if (path === "/api/policy") {
     data.policy = request.postDataJSON();
@@ -201,6 +223,45 @@ try {
     await click("Sign in");
     await visible("Gateway overview");
   }
+  await click("Exits");
+  await visible("Web editing is disabled");
+  assert.equal(await page.getByText("Add exit").count(), 0);
+  data.web_exits = true;
+  data.wireproxy = true;
+  await page.clock.fastForward(5100);
+  await visible("Defined at startup");
+  await click("Add exit");
+  data.policy.revision++;
+  await page.clock.fastForward(5100);
+  await visible("Exits changed elsewhere");
+  await click("Add exit");
+  await click("Cancel");
+  data.exits = [];
+  data.policy.order = [];
+  data.policy.revision++;
+  await page.clock.fastForward(5100);
+  await visible("No exits configured");
+  await click("Add exit");
+  await page.getByLabel("Exit ID").fill("demo");
+  await page.locator("textarea").fill("synthetic profile");
+  await page
+    .getByLabel("Worker type")
+    .selectOption({ label: "External SOCKS5" });
+  await page.getByLabel("SOCKS address").fill("127.0.0.1:19000");
+  await page.getByLabel("SOCKS credentials").fill("dummy:example-password");
+  nextError = 422;
+  await click("Save exit");
+  await visible("Check the exit ID");
+  await click("Save exit");
+  await visible("Exit pool updated");
+  await click("Edit exit");
+  assert.equal(await page.getByLabel("SOCKS credentials").inputValue(), "");
+  await page.getByLabel("City").fill("Tokyo");
+  await click("Save exit");
+  await visible("Tokyo");
+  await click("Remove");
+  await click("Confirm removal");
+  await visible("No exits configured");
   await page.evaluate(() =>
     document.querySelector("#app").__vue_app__.unmount(),
   );

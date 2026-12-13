@@ -18,6 +18,20 @@ state_file = "/var/lib/wirepivot/policy.json"
 
 Open the exact configured IP and port in a browser. Use SSH local forwarding to the same loopback address and port for remote administration. The browser keeps the token in memory. Refreshing or signing out clears it.
 
+## Manage exits
+
+When the console is enabled, **Exits → Add exit** is available by default. You can start with an empty pool. The gateway refuses proxy requests until an exit passes its health checks.
+
+- For WireGuard, configure the trusted `wireproxy` executable at startup. Choose a unique loopback address and port and paste one complete profile. Include numeric tunnel DNS, a single peer and a default route.
+- For an external SOCKS5 worker, enter its address and `username:password`. Use a password of 12–255 printable ASCII characters without spaces.
+- Exits from TOML or `WIREPIVOT_EXITS` appear as **Startup**. Change their definitions at the source. You can edit or remove **Admin** exits here. Leave the secret blank when editing to keep it. Changing an external address requires fresh credentials.
+
+Saving an exit validates the combined pool and updates the state file atomically. The gateway pauses admission, lets streams finish for up to `drain_seconds`, then stops the old workers and starts the new pool. Streams remaining at the deadline close. New workers must pass their health checks. Removing the last exit leaves the console available.
+
+**Protect the state file and its backups as secrets.** It now contains any profiles and credentials entered in the console, in plaintext, alongside policy. Use an owner-only directory on persistent storage. The API never returns saved credentials. Anyone with the admin token can choose where traffic exits. Only grant it to trusted operators.
+
+To prevent web edits, set `web_exits = false` under `[admin]` or set `WIREPIVOT_WEB_EXITS=false` and restart. Supply at least one startup exit. Stored admin exits remain on disk and are ignored until editing is enabled again. The console still supports monitoring, draining and routing policy.
+
 ## Monitor and drain
 
 Overview shows active streams, readiness, throughput and recent checks. The chart samples every five seconds. The pool table shows up to an hour of probe results. Grey bars have no data. Select an exit to run an immediate check, drain new assignments or resume it. A drain does not break active streams. The last ready exit cannot be drained.
@@ -26,8 +40,8 @@ Overview shows active streams, readiness, throughput and recent checks. The char
 
 Edit rotation order, enabled exits, time ranges, thresholds and connection limits. Review the diff before applying. A successful update writes a new revision to disk and changes routing for new connections. Review rollback restores the previous settings as a new revision within the current session. A stale revision must be refreshed before saving.
 
-A persisted policy takes precedence over startup policy and tuning. Before changing the exit inventory, stop the service and back up the state file outside its configured path. On the next start the TOML becomes the initial policy. Keep worker keys and bootstrap addresses on the host.
+A persisted policy takes precedence over startup policy and tuning. Existing order and disabled settings follow exit IDs. New IDs go at the end. Keep at least one enabled exit when the pool is nonempty.
 
 ## Health and API
 
-GET /readyz returns 200 when at least one enabled exit is healthy, otherwise 503. It is local and does not require a token. GET /api/status, POST /api/change and POST /api/policy require a bearer token. Mutations use JSON. Do not publish this port. Activity includes the most recent 128 state transitions and administration events, without request destinations.
+GET /readyz returns 200 when at least one enabled exit is healthy, otherwise 503. It is local and does not require a token. GET /api/status, POST /api/change, POST /api/exits and POST /api/policy require a bearer token. Mutations use JSON. Do not publish this port. Activity includes the most recent 128 state transitions and administration events, without request destinations.

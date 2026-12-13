@@ -1263,3 +1263,93 @@ button.toggle[aria-checked="true"]:hover:enabled {
 .top .wrap nav {
   flex-shrink: 0;
 }
+.empty-pool {
+  text-align: center;
+  padding: clamp(36px, 8vw, 88px) 20px;
+}
+.empty-pool > svg {
+  background: var(--pale);
+  color: var(--blue);
+  width: 52px;
+  height: 52px;
+  padding: 13px;
+  border-radius: 14px;
+  margin-bottom: 12px;
+}
+.empty-pool p {
+  max-width: 430px;
+  margin: 8px auto 22px;
+}
+.empty-pool button {
+  margin: auto;
+}
+.exit-editor {
+  max-width: 720px;
+  margin: 0 auto;
+}
+.exit-editor label {
+  min-width: 0;
+}
+.exit-editor .full {
+  grid-column: 1/-1;
+}
+.exit-editor input,
+.exit-editor textarea,
+.exit-editor select {
+  display: block;
+  width: 100%;
+  margin: 6px 0 3px;
+  padding: 10px;
+  border: 1px solid #c7d4e4;
+  border-radius: 5px;
+  background: white;
+}
+.exit-editor textarea {
+  font: 13px/1.5 var(--mono);
+  resize: vertical;
+}
+.exit-editor :disabled {
+  background: var(--bg);
+}
+.exit-editor p {
+  margin-top: 12px;
+}
+.exit-editor .alert {
+  margin: 20px 0;
+}
+.exit-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 15px;
+}
+.exit-tools small {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.exit-tools code,
+.split code,
+.split small {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.exit-source {
+  font-size: 12px;
+  color: var(--blue);
+}
+button.remove-exit {
+  color: #ad362c;
+}
+@media (max-width: 600px) {
+  .exit-editor .inputs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .exit-tools code {
+    width: 100%;
+  }
+  .exit-tools .right {
+    margin: 0;
+  }
+}

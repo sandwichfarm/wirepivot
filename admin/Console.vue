@@ -1,6 +1,9 @@
 <script setup>
 import { ref, computed, onUnmounted } from "vue";
 import {
+  Plus,
+  Pencil,
+  Trash2,
   LayoutDashboard,
   Network,
   SlidersHorizontal,
@@ -70,7 +73,8 @@ const selected = ref(0),
   filter = ref("All"),
   range = ref("1h");
 const exits = computed(() =>
-  snapshot.value.exits.map(({ worker, state, health }) => ({
+  snapshot.value.exits.map(({ worker, state, health, web_socks }) => ({
+    web_socks,
     ...worker,
     health,
     state,
@@ -114,7 +118,44 @@ function pack() {
 }
 let timer,
   epoch = 0;
+const editor = ref(null);
+function editExit(
+  action,
+  source = {
+    id: "",
+    city: "",
+    country: "",
+    managed: snapshot.value.wireproxy,
+    web_socks: "",
+  },
+) {
+  go("Exits");
+  editor.value = {
+    action,
+    exit: {
+      id: source.id,
+      city: source.city,
+      country: source.country,
+      managed: source.managed,
+      socks: source.web_socks,
+      secret: "",
+    },
+  };
+}
+async function applyExit() {
+  const { action, exit } = editor.value;
+  const change =
+    action === "remove" ? { action, id: exit.id } : { action, exit };
+  if (await sync("exits", { revision: rev.value, change })) {
+    selected.value = Math.max(
+      0,
+      exits.value.findIndex((e) => e.id === exit.id),
+    );
+    notice.value = "Exit pool updated. Workers are restarting.";
+  }
+}
 function signOut() {
+  editor.value = null;
   epoch++;
   clearInterval(timer);
   snapshot.value = null;
@@ -138,6 +179,10 @@ async function request(path, data) {
     },
     body: data ? JSON.stringify(data) : undefined,
   });
+  if (path === "exits" && r.status === 422)
+    throw Error(
+      "Check the exit ID, SOCKS address and credentials or profile. IDs, addresses and WireGuard keys must be unique.",
+    );
   if (!r.ok)
     throw Error(
       {
@@ -172,6 +217,14 @@ async function sync(action, body) {
     }
     snapshot.value = data;
     if (rev.value !== data.policy.revision) {
+      if (editor.value && action !== "exits")
+        error.value =
+          "Exits changed elsewhere. Review the current pool before retrying.";
+      editor.value = null;
+      selected.value = Math.max(
+        0,
+        Math.min(selected.value, data.exits.length - 1),
+      );
       rev.value = data.policy.revision;
       saved.value = unpack(data.policy, exits.value);
       draft.value = clone(live.value);
@@ -188,6 +241,8 @@ async function sync(action, body) {
 }
 onUnmounted(() => clearInterval(timer));
 function go(name) {
+  editor.value = null;
+  error.value = "";
   page.value = name;
   notice.value = "";
   filter.value = "All";
@@ -398,13 +453,7 @@ async function copy() {
       <div class="title">
         <div>
           <h1>
-            {{
-              page === "Overview"
-                ? "Gateway overview"
-                : page === "Exits"
-                  ? "WireGuard exits"
-                  : page
-            }}
+            {{ page === "Overview" ? "Gateway overview" : page }}
           </h1>
           <div v-if="page === 'Overview'" class="sub">
             <button class="plain copy" @click="copy" aria-label="Copy endpoint">
@@ -416,7 +465,9 @@ async function copy() {
           <p v-else>
             {{
               page === "Exits"
-                ? "Inspect health checks and manage new connections."
+                ? snapshot.web_exits
+                  ? "Manage workers and inspect their health checks."
+                  : "Exit definitions are managed at startup. Web editing is disabled."
                 : page === "Configuration"
                   ? "Changes apply to new connections. Existing streams keep their exit."
                   : "Recent health checks, routing decisions and configuration changes."
@@ -424,13 +475,23 @@ async function copy() {
           </p>
         </div>
         <button
-          v-if="page === 'Overview'"
+          v-if="page === 'Overview' && exits.length"
           @click="probe(exits)"
           :disabled="checking"
         >
           <RefreshCw :class="{ spin: checking }" />{{
             checking ? "Checking…" : "Check all exits"
           }}
+        </button>
+        <button
+          v-if="
+            page === 'Exits' && snapshot.web_exits && exits.length && !editor
+          "
+          class="primary"
+          :disabled="checking || changes.length > 0 || exits.length >= 128"
+          @click="editExit('add')"
+        >
+          <Plus /> Add exit
         </button>
         <code v-if="page === 'Configuration'" class="sub"
           >Revision {{ rev }}</code
@@ -448,8 +509,30 @@ async function copy() {
           <RotateCcw />Review rollback
         </button>
       </div>
+      <div v-if="page === 'Exits' && changes.length" class="alert">
+        <Info />Apply or discard your pending policy changes before editing
+        exits.
+      </div>
+      <section
+        v-if="!exits.length && !editor && ['Overview', 'Exits'].includes(page)"
+        class="panel empty-pool"
+      >
+        <Network />
+        <h2>No exits configured</h2>
+        <p>
+          Add your first exit to start routing connections. Until an exit passes
+          its health checks, the gateway refuses new streams.
+        </p>
+        <button
+          class="primary"
+          :disabled="checking || changes.length > 0"
+          @click="editExit('add')"
+        >
+          <Plus /> Add exit
+        </button>
+      </section>
       <div
-        v-if="status !== 'Healthy' && page === 'Overview'"
+        v-if="exits.length && status !== 'Healthy' && page === 'Overview'"
         class="alert"
         :class="{ error: !ready.length }"
       >
@@ -479,7 +562,7 @@ async function copy() {
           Inspect <ArrowRight />
         </button>
       </div>
-      <template v-if="page === 'Overview'">
+      <template v-if="page === 'Overview' && exits.length">
         <section class="panel plot">
           <div class="stats">
             <div>
@@ -637,7 +720,137 @@ async function copy() {
         </div>
       </template>
       <template v-if="page === 'Exits'">
-        <div class="split">
+        <form
+          v-if="editor"
+          class="panel padded exit-editor"
+          autocomplete="off"
+          @submit.prevent="applyExit"
+        >
+          <h2>
+            {{
+              editor.action === "add"
+                ? "Add exit"
+                : editor.action === "edit"
+                  ? "Edit exit"
+                  : "Remove exit"
+            }}
+          </h2>
+          <p v-if="editor.action === 'remove'">
+            Remove <code>{{ editor.exit.id }}</code> and its stored credentials?
+            This cannot be undone.
+          </p>
+          <template v-else>
+            <div class="inputs">
+              <label
+                >Exit ID<input
+                  v-model.trim="editor.exit.id"
+                  :disabled="editor.action === 'edit'"
+                  required
+                  pattern="[A-Za-z0-9_\-]{1,48}"
+                  maxlength="48"
+                  placeholder="ams-01"
+              /></label>
+              <label
+                >Worker type<select
+                  :disabled="editor.action === 'edit'"
+                  v-model="editor.exit.managed"
+                  @change="
+                    editor.exit.secret = '';
+                    editor.exit.socks = '';
+                  "
+                >
+                  <option :value="true" :disabled="!snapshot.wireproxy">
+                    WireGuard
+                  </option>
+                  <option :value="false">External SOCKS5</option>
+                </select></label
+              >
+              <label
+                >City <small>Optional</small
+                ><input
+                  v-model.trim="editor.exit.city"
+                  maxlength="64"
+                  placeholder="Amsterdam"
+              /></label>
+              <label
+                >Country code <small>Optional</small
+                ><input
+                  v-model.trim="editor.exit.country"
+                  maxlength="2"
+                  placeholder="NL"
+              /></label>
+              <label class="full"
+                >SOCKS address<input
+                  v-model.trim="editor.exit.socks"
+                  required
+                  maxlength="255"
+                  :placeholder="
+                    editor.exit.managed
+                      ? '127.0.0.1:12001'
+                      : 'proxy.example.org:1080'
+                  "
+                />
+                <small>{{
+                  editor.exit.managed
+                    ? "Use a unique loopback address and port for this worker."
+                    : "Enter a host and port without a protocol or credentials."
+                }}</small>
+              </label>
+              <label class="full" v-if="editor.exit.managed"
+                >WireGuard profile
+                <textarea
+                  v-model="editor.exit.secret"
+                  spellcheck="false"
+                  :required="editor.action === 'add'"
+                  placeholder="Paste the complete WireGuard configuration"
+                  rows="5"
+                ></textarea>
+                <small
+                  >Include numeric DNS, one peer and a default route.</small
+                >
+              </label>
+              <label class="full" v-else
+                >SOCKS credentials
+                <input
+                  type="password"
+                  v-model="editor.exit.secret"
+                  autocomplete="new-password"
+                  :required="
+                    editor.action === 'add' ||
+                    editor.exit.socks !== focus.web_socks
+                  "
+                  placeholder="username:password"
+                />
+                <small>Use a password of at least 12 characters.</small>
+              </label>
+            </div>
+            <p v-if="editor.action === 'edit'">
+              Leave the secret blank to keep it. A new external address requires
+              fresh credentials.
+            </p>
+          </template>
+          <div class="alert">
+            <Info />Saving drains active streams up to the configured timeout
+            and restarts the exit pool. Routing pauses until health checks pass.
+          </div>
+          <div class="flex">
+            <button
+              type="button"
+              class="right"
+              :disabled="checking"
+              @click="go('Exits')"
+            >
+              Cancel
+            </button>
+            <button
+              :disabled="checking"
+              :class="editor.action === 'remove' ? 'remove-exit' : 'primary'"
+            >
+              {{ editor.action === "remove" ? "Confirm removal" : "Save exit" }}
+            </button>
+          </div>
+        </form>
+        <div class="split" v-else-if="focus">
           <aside class="panel">
             <div class="heading">
               <h2>Exit pool</h2>
@@ -654,7 +867,10 @@ async function copy() {
             >
               <b :class="'flag ' + e.cc" /><span
                 ><code>{{ e.id }}</code
-                ><small>{{ e.city }}</small></span
+                ><small>{{ e.city }}</small
+                ><small v-if="snapshot.web_exits" class="exit-source">{{
+                  e.web_socks ? "Admin" : "Startup"
+                }}</small></span
               ><span class="badge right" :class="state(e)"
                 ><i />{{ state(e) }}</span
               >
@@ -669,6 +885,29 @@ async function copy() {
                   class="badge right"
                   :class="state(focus)"
                   ><i />{{ state(focus) }}</span
+                >
+              </div>
+              <div class="exit-tools" v-if="snapshot.web_exits">
+                <template v-if="focus.web_socks">
+                  <code>{{ focus.web_socks }}</code>
+                  <button
+                    class="plain link right"
+                    :disabled="checking || changes.length > 0"
+                    @click="editExit('edit', focus)"
+                  >
+                    <Pencil /> Edit exit
+                  </button>
+                  <button
+                    class="plain remove-exit"
+                    :disabled="checking || changes.length > 0"
+                    @click="editExit('remove', focus)"
+                  >
+                    <Trash2 /> Remove
+                  </button>
+                </template>
+                <small v-else
+                  ><Lock /> Defined at startup. Update this exit in the gateway
+                  configuration.</small
                 >
               </div>
               <div class="details">

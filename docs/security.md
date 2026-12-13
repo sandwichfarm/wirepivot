@@ -17,6 +17,6 @@ SOCKS username/password and HTTP Basic send credentials over the client-to-gatew
 | One worker restarts | Check unique keys, bind ports, executable path, file ownership and upstream config validation |
 | Browser receives 403 | Use the configured numeric loopback address and exact port, including for SSH forwarding |
 | Rotation looks stuck | Check connection reuse, the number of eligible exits and the active time window |
-| Policy fails after an inventory edit | Back up the prior state and follow the [inventory procedure](./admin.md#change-policy) |
+| Policy fails after an inventory edit | Check for duplicate IDs or addresses and keep an exit enabled in the [combined pool](./admin.md#manage-exits) |
 
 Only local operators should inspect raw worker diagnostics. Avoid copying secrets or private destination data into support requests.
