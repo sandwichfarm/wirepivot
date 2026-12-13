@@ -71,6 +71,54 @@ def until(check,timeout=22):
         time.sleep(.15)
     raise AssertionError('condition timed out')
 
+def admission(tmp):
+    """Test local admission limits with a low descriptor budget in the child only."""
+    import resource
+    def constrain():
+        resource.setrlimit(resource.RLIMIT_NOFILE,(48,48))
+    auth=tmp/'login'
+    auth.write_text('client:fixture-password')
+    for allowed,capacity,attempts in [('192.0.2.0/24',16,1),('127.0.0.1/32',1,2),('127.0.0.1/32',96,60)]:
+        endpoint=port()
+        cfg=tmp/'external.toml'
+        cfg.write_text(f'''listen = "{HOST}:{endpoint}"
+client_auth = "{auth}"
+clients = ["{allowed}"]
+probe_urls = ["https://{IP}/ready"]
+drain_seconds = 0
+[tuning]
+total = {capacity}
+limit = {capacity}
+[[exits]]
+id="remote-1"
+socks="{HOST}:{port()}"
+auth_file="{auth}"
+''')
+        with contextlib.ExitStack() as stack:
+            proc=sp.Popen([BIN,'serve',str(cfg)],preexec_fn=constrain,env=dict(os.environ,TOKIO_WORKER_THREADS='2'))
+            stack.callback(stop,proc)
+            sockets=[]
+            def opened():
+                assert proc.poll() is None
+                sockets.append(stack.enter_context(socket.create_connection((HOST,endpoint),timeout=2)))
+                return True
+            until(opened,5)
+            for _ in range(attempts-1):
+                opened()
+            if attempts<=2:
+                assert sockets[-1].recv(1)==b''
+            else:
+                time.sleep(.25)
+                for sock in sockets:
+                    sock.close()
+                time.sleep(.3)
+                assert opened()
+                sockets[-1].sendall(b'\x05\x01\x02')
+                assert sockets[-1].recv(2)==b'\x05\x02'
+            proc.send_signal(signal.SIGINT)
+            assert proc.wait(5)==0
+    print('client ACL, connection limit, low-descriptor recovery passed')
+
 def exercise(tmp,stack):
     ctx,ca=issue(tmp)
     proxy,api=port(),port()
@@ -141,22 +189,6 @@ socks="{HOST}:{port()}"
 wg_config="{client}"
 '''
     cfg.write_text(config)
-    external=tmp/'external.toml'
-    auth=tmp/'login'
-    auth.write_text('client:fixture-password')
-    external.write_text(f'''listen = "{HOST}:{port()}"
-client_auth = "{auth}"
-clients = ["127.0.0.1/32"]
-probe_urls = ["https://{IP}/ready"]
-[[exits]]
-id="remote-1"
-socks="{HOST}:{port()}"
-auth_file="{auth}"
-''')
-    external_proc=launch(BIN,'serve',str(external))
-    time.sleep(.3)
-    external_proc.send_signal(signal.SIGINT)
-    assert external_proc.wait(5)==0
     sp.run([BIN,'check',str(cfg)],check=True)
     service=launch(BIN,'serve',str(cfg))
     def request(path='status',data=None,code=200,token=TOKEN):
@@ -275,4 +307,5 @@ auth_file="{auth}"
 if __name__=='__main__':
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as d,contextlib.ExitStack() as stack:
+        admission(Path(d))
         exercise(Path(d),stack)
