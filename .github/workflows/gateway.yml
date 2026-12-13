@@ -41,8 +41,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, generic]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       binary: ${{ steps.plan.outputs.binary }}
@@ -90,9 +89,10 @@ jobs:
   release:
     needs: verify
     if: |
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      github.repository == 'sandwichfarm/wirepivot' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       (needs.verify.outputs.build == 'true' || needs.verify.outputs.package == 'true')
-    runs-on: [self-hosted, generic]
+    runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:
       contents: write

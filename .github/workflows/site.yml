@@ -22,8 +22,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   verify:
-    if: github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, generic]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -35,7 +34,9 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run site && npm test
       - name: Publish verified files directly from the workspace
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: |
+          github.repository == 'sandwichfarm/wirepivot' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: node scripts/publish.mjs
         env:
           BUNNY_STORAGE_KEY: ${{ secrets.BUNNY_STORAGE_KEY }}
