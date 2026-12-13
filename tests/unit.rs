@@ -443,3 +443,154 @@ async fn relay_preserves_early_payload_and_half_close() {
     assert_eq!(data, "HTTP/1.1 200 Connection Established\r\n\r\nworld");
     assert_eq!(gateway.await.unwrap(), 10);
 }
+
+#[tokio::test]
+async fn truncated_or_abandoned_client_frames() {
+    // Drop the input at every byte boundary, then repeat with the reply side gone too.
+    let auth = b"\x05\x01\x02\x01\x01u\x01p\x05\x01\x00\x03\x03abc\x00\x50";
+    let ipv4 = b"\x05\x01\x00\x05\x01\x00\x01\x01\x01\x01\x01\x00\x50";
+    let ipv6 = b"\x05\x01\x00\x05\x01\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x50";
+    for (frame, secret) in [
+        (&auth[..], Some("u:p")),
+        (&ipv4[..], None),
+        (&ipv6[..], None),
+    ] {
+        for end in 0..frame.len() {
+            let (mut client, mut sock) = duplex(128);
+            client.write_all(&frame[..end]).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(handshake(&mut sock, secret).await.is_err());
+        }
+    }
+    for (frame, secret) in [
+        (&b"\x05\x01\x00\x05\x01\x00\x03\x01\xff\x00\x50"[..], None),
+        (b"\x05\x01\x00\x05\x02\x00\x01", None),
+        (b"\x05\x01\x00", Some("u:p")),
+        (auth, Some("u:p")),
+        (b"CONNECT [invalid HTTP/1.1\r\nHost: a\r\n\r\n", None),
+        (b"CONNECT a:1 HTTP/1.1\r\nBad header\r\n\r\n", None),
+        (b"CONNECT a HTTP/1.1\r\nHost: a\r\n\r\n", None),
+        (b"CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n", Some("u:p")),
+    ] {
+        for close in [false, true] {
+            let (mut client, mut sock) = duplex(256);
+            client.write_all(frame).await.unwrap();
+            client.shutdown().await.unwrap();
+            if close {
+                drop(client)
+            }
+            assert_eq!(
+                handshake(&mut sock, secret).await.is_ok(),
+                !close && frame == auth
+            );
+        }
+    }
+    for http in [true, false] {
+        let (client, mut sock) = duplex(16);
+        drop(client);
+        assert!(reply(&mut sock, http, 1).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn truncated_upstream_responses() {
+    use tokio::net::TcpListener;
+    let target = Target {
+        host: "1.1.1.1".into(),
+        port: 80,
+    };
+    for (reply, secret) in [
+        (&b""[..], "u:p"),
+        (b"\x05\x02", "invalid"),
+        (b"\x05\x02", "u:p"),
+        (b"\x05\x02\x01\x00", "u:p"),
+        (b"\x05\x02\x01\x00\x05\x00\x00\x01", "u:p"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let fake = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(reply).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let _ = peer.read_to_end(&mut vec![]).await;
+        });
+        assert!(connect(&addr, Some(secret), &target).await.is_err());
+        fake.await.unwrap();
+    }
+}
+
+#[test]
+fn no_healthy_exit_in_each_mode() {
+    for mode in [
+        Mode::RoundRobin,
+        Mode::Random,
+        Mode::RandomTime,
+        Mode::Failover,
+    ] {
+        let p = pool(mode);
+        for i in 0..3 {
+            p.lock().unwrap().observe(i, 0, None, "unavailable");
+        }
+        assert!(Lease::acquire(&p, None).is_none());
+    }
+}
+
+#[test]
+fn invalid_local_files_and_routes() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    use wirepivot::{admin, worker};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("missing");
+    assert!(Settings::load(&f).is_err());
+    assert!(auth(&f).is_err());
+    assert!(validate_wg(&f).is_err());
+    assert!(validate_wg(Path::new(OsStr::from_bytes(b"/bad\xff"))).is_err());
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&[255]).unwrap();
+    assert!(read(file.path(), true).is_err());
+    let mut wg = tempfile::NamedTempFile::new().unwrap();
+    writeln!(wg,"[Interface]\nPrivateKey = fixture\nDNS = ::1\nMTU = 1280\nListenPort = 1234\n[Peer]\nAllowedIPs = ::/0").unwrap();
+    assert_eq!(validate_wg(wg.path()).unwrap(), "fixture");
+    writeln!(wg, "malformed").unwrap();
+    assert!(validate_wg(wg.path()).is_err());
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    writeln!(file, "no-separator").unwrap();
+    assert!(auth(file.path()).is_err());
+    let mut cfg = Settings::load(Path::new("examples/external.toml")).unwrap();
+    let policy = cfg.validate().unwrap();
+    assert!(admin::load(file.path(), policy.clone()).is_err());
+    assert!(admin::load(&file.path().join("bad"), policy.clone()).is_err());
+    let mut invalid = policy.clone();
+    invalid.revision = 0;
+    std::fs::write(file.path(), serde_json::to_string(&invalid).unwrap()).unwrap();
+    assert!(admin::load(file.path(), policy).is_err());
+    cfg.probe_ca = Some(f.clone());
+    assert!(worker::connector(&cfg).is_err());
+    cfg.probe_ca = Some(file.path().to_owned());
+    assert!(worker::connector(&cfg).is_err());
+    cfg.client_auth = Some(f.clone());
+    cfg.listen = "0.0.0.0:1080".parse().unwrap();
+    cfg.clients.clear();
+    assert!(cfg.validate().is_err());
+    cfg.clients = vec!["bad".into()];
+    assert!(cfg.validate().is_err());
+    cfg.clients = vec!["127.0.0.0/8".into()];
+    cfg.allow_private = vec!["bad".into()];
+    assert!(cfg.validate().is_err());
+    cfg.allow_private.clear();
+    cfg.probe_urls = vec!["bad uri".into()];
+    assert!(cfg.validate().is_err());
+    cfg.probe_urls = vec!["https://example.net".into()];
+    cfg.tuning.idle = 0;
+    assert!(cfg.validate().is_err());
+    cfg.tuning.idle = 60;
+    cfg.wireproxy = Some("/bin/false".into());
+    cfg.exits[0].socks = "bad address".into();
+    assert!(cfg.validate().is_err());
+    cfg.exits[0].wg_config = Some(f);
+    cfg.exits[0].auth_file = None;
+    cfg.exits[0].socks = "example.test:1111".into();
+    assert!(cfg.validate().is_err());
+    cfg.exits[0].socks = "127.0.0.1:1111".into();
+    assert!(cfg.validate().is_err());
+}

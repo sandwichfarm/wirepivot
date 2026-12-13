@@ -5,7 +5,20 @@ for entry in linux-amd64:x86_64-unknown-linux-musl linux-arm64:aarch64-unknown-l
   target=${entry#*:}
   platform=${entry%:*}
   rustup target add "$target"
-  cargo zigbuild --locked --release --target "$target"
+  if [[ "$platform" == darwin-* ]]; then
+    # Zig compiles the C dependencies. Use Rust's Mach-O linker for the
+    # final binary. The Rust standard library requests c, m and iconv
+    # even when dead stripping leaves only libSystem imports.
+    stubs="$RUNNER_TEMP/wp-darwin"
+    mkdir -p "$stubs"
+    for lib in System c m iconv; do
+      ln -sf "$RUNNER_TEMP/wp-tools/lib/libc/darwin/libSystem.tbd" "$stubs/lib$lib.tbd"
+    done
+    RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld64.lld -L native=$stubs" \
+      cargo zigbuild --locked --release --target "$target"
+  else
+    cargo zigbuild --locked --release --target "$target"
+  fi
   binary="target/$target/release/wirepivot"
   file "$binary"
   if [[ "$platform" == linux-amd64 ]]; then

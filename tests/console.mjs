@@ -1,6 +1,5 @@
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
 
 const browser = await chromium.launch(
   process.env.CI ? {} : { channel: "chrome" },

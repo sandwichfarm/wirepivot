@@ -7,9 +7,12 @@ on:
       - 'src/**'
       - 'Cargo.*'
       - 'admin/**'
+      - 'tests/inputs.sh'
       - 'tests/unit.rs'
       - 'tests/tunnels.py'
       - 'tests/console.mjs'
+      - 'tests/admin-coverage.mjs'
+      - 'tests/fixture.mjs'
       - 'scripts/coverage.sh'
       - 'scripts/tools.sh'
       - 'scripts/release.sh'
@@ -48,6 +51,7 @@ jobs:
           fetch-depth: 0
       - id: plan
         run: |
+          tests/inputs.sh
           scripts/inputs.sh >> "$GITHUB_OUTPUT"
           binary=$(scripts/inputs.sh | sed -n 's/^binary=//p')
           image=$(scripts/inputs.sh | sed -n 's/^image=//p')
@@ -61,6 +65,7 @@ jobs:
           npm run admin
           git diff --exit-code --stat admin/dist
           npx playwright install --with-deps chromium
+          npm run test:admin
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.99.1

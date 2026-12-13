@@ -1,0 +1,234 @@
+import { build } from "vite";
+import { createInstrumenter } from "istanbul-lib-instrument";
+import coverage from "istanbul-lib-coverage";
+import { chromium } from "playwright";
+import { resolve } from "node:path";
+import assert from "node:assert/strict";
+import { data } from "./fixture.mjs";
+
+// Probe bins ignore stale results and preserve failures in a mixed minute.
+data.exits[1].worker.history.push([data.now - 7200, true], [data.now - 2400, true]);
+const outDir = resolve("target/ui-coverage");
+const instrument = createInstrumenter({
+  esModules: true,
+  coverageGlobalScope: "window",
+  coverageGlobalScopeFunc: false,
+});
+await build({
+  root: "admin",
+  build: { outDir, emptyOutDir: true },
+  logLevel: "error",
+  plugins: [
+    {
+      name: "coverage",
+      enforce: "pre",
+      transform(code, id) {
+        if (id === resolve("admin/main.js"))
+          return instrument.instrumentSync(code, "main.js");
+        if (id === resolve("admin/Console.vue"))
+          return code.replace(
+            /<script setup>([\s\S]*?)<\/script>/,
+            (_, script) =>
+              "<script setup>" +
+              instrument.instrumentSync(script, "Console.vue") +
+              "</script>",
+          );
+      },
+    },
+  ],
+});
+
+const browser = await chromium.launch(
+  process.env.CI ? {} : { channel: "chrome" },
+);
+const page = await browser.newPage({ viewport: { width: 1360, height: 940 } });
+page.setDefaultTimeout(4000);
+const errors = [];
+page.on("pageerror", (e) => errors.push(String(e)));
+const click = (name) => page.getByRole("button", { name, exact: true }).click();
+const visible = (text) => page.getByText(text).first().waitFor();
+const fill = (i, value) => page.locator("input").nth(i).fill(String(value));
+let nextError, delay, response;
+let lastChange;
+await page.route("**/*", async (route) => {
+  const request = route.request();
+  const path = new URL(request.url()).pathname;
+  if (!path.startsWith("/api/")) {
+    if (!["/", "/app.js", "/app.css", "/app.svg"].includes(path))
+      return route.abort();
+    return route.fulfill({
+      path: outDir + (path === "/" ? "/index.html" : path),
+    });
+  }
+  if (delay && path === "/api/status") {
+    response = route;
+    return;
+  }
+  if (nextError) {
+    const status = nextError;
+    nextError = null;
+    return route.fulfill({ status });
+  }
+  if (path === "/api/change") {
+    lastChange = request.postDataJSON();
+    if (lastChange.action !== "probe")
+      data.exits.find((e) => e.worker.id === lastChange.id).state =
+        lastChange.action === "resume" ? "Ready" : "Draining";
+  }
+  if (path === "/api/policy") {
+    data.policy = request.postDataJSON();
+    data.policy.revision++;
+  }
+  return route.fulfill({ json: data });
+});
+try {
+  await page.clock.install();
+  await page.goto("http://127.0.0.1/");
+  await fill(0, "test-token");
+  for (const [status, text] of [
+    [401, "Invalid token"],
+    [500, "Request failed"],
+  ]) {
+    nextError = status;
+    await click("Sign in");
+    await visible(text);
+  }
+  await click("Sign in");
+  await visible("Gateway overview");
+  await page.locator(".trace").hover();
+  await click("24h");
+  await page.evaluate(() =>
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text) => {
+          window.copied = text;
+        },
+      },
+    }),
+  );
+  await click("Copy endpoint");
+  assert.equal(await page.evaluate(() => window.copied), data.endpoint);
+  await page.clock.fastForward(1700);
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => {
+      throw Error("denied");
+    };
+  });
+  await click("Copy endpoint");
+  await visible("Proxy address");
+  for (const exit of data.exits) exit.health = exit.state = "Down";
+  await page.clock.fastForward(5100);
+  await visible("No healthy exits");
+  data.exits[0].state = data.exits[0].health = "Recovering";
+  for (const exit of data.exits.slice(1)) exit.state = exit.health = "Ready";
+  await click("Check all exits");
+  await visible("1 of 4 exits unavailable");
+  assert.equal(lastChange.id, null);
+  await click("Inspect");
+  await visible("recovery checks");
+  nextError = 429;
+  await click("Check now");
+  await visible("Too many attempts");
+  await click("Check now");
+  await visible("Probe requested");
+  assert.equal(lastChange.id, "ams-01");
+  await page.locator(".side").nth(1).click();
+  nextError = 409;
+  await click("Drain exit");
+  await visible("Revision conflict");
+  await click("Drain exit");
+  await visible("Draining fra-02");
+  await click("Resume");
+  await visible("fra-02 resumed");
+  await click("Overview");
+  await page.locator(".policyLink").click();
+  for (const i of [1, 2, 3]) await page.getByRole("switch").nth(i).click();
+  await visible("Keep at least one ready");
+  await page.getByRole("switch").first().click();
+  await visible("Enable at least one");
+  await click("Discard");
+  const policy = (i) => page.locator(".choices button").nth(i).click();
+  await policy(3);
+  await fill(0, 200);
+  await visible("minimum duration exceeds");
+  await policy(1);
+  data.policy.revision++;
+  await page.clock.fastForward(5100);
+  await visible("Configuration changed elsewhere");
+  await click("Discard");
+  await page.clock.fastForward(5100);
+  await visible("Revision 43");
+  await policy(3);
+  await fill(0, "");
+  await visible("positive whole");
+  await fill(0, 20);
+  await click("Move fra-02 up");
+  await page.getByRole("switch").last().click();
+  await click("Health & limits");
+  await fill(0, 0);
+  await visible("positive whole");
+  await fill(0, 1);
+  await visible("probe timeout must be shorter");
+  await fill(0, 6);
+  await fill(4, 100);
+  await visible("per-exit limit exceeds");
+  await fill(4, 4000);
+  await click("Review changes");
+  await visible("Validation passed");
+  nextError = 422;
+  await click("Apply revision 44");
+  await visible("outside the allowed range");
+  await click("Apply revision 44");
+  await visible("Revision 44 applied");
+  assert.deepEqual(data.policy.disabled, ["lon-04"]);
+  assert.equal(data.policy.order[0], "fra-02");
+  await click("Review rollback");
+  await click("Apply revision 45");
+  await visible("Revision 45 applied");
+  assert.equal(data.policy.policy, "round_robin");
+  for (const status of [200, 403]) {
+    delay = true;
+    const pending = page.waitForRequest("**/api/status");
+    await page.clock.fastForward(5100);
+    await pending;
+    await page.clock.fastForward(5100);
+    await click("Sign out");
+    delay = false;
+    await response.fulfill({ status, json: data });
+    await page.locator("button:enabled").first().waitFor();
+    assert.equal(await page.locator("[role=alert]").count(), 0);
+    await fill(0, "test-token");
+    await click("Sign in");
+    await visible("Gateway overview");
+  }
+  await page.evaluate(() =>
+    document.querySelector("#app").__vue_app__.unmount(),
+  );
+  assert.deepEqual(errors, []);
+  const map = coverage.createCoverageMap(
+    await page.evaluate(() => window.__coverage__),
+  );
+  assert.deepEqual(map.files().sort(), ["Console.vue", "main.js"]);
+  for (const filename of map.files()) {
+    const file = map.fileCoverageFor(filename);
+    const summary = file.toSummary();
+    for (const [id, hits] of Object.entries(file.b))
+      if (hits.includes(0))
+        console.error(
+          "Missed branch",
+          filename,
+          file.branchMap[id].loc.start.line,
+          hits,
+        );
+    for (const metric of ["statements", "lines", "functions", "branches"]) {
+      const { covered, total } = summary[metric];
+      console.log(filename, metric, covered, "/", total);
+      assert.equal(covered, total, "Missed lines: " + file.getUncoveredLines());
+    }
+  }
+} catch (err) {
+  console.error(errors, (await page.locator("body").innerText()).slice(0, 600));
+  throw err;
+} finally {
+  await browser.close();
+}

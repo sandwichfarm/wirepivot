@@ -10,6 +10,7 @@ on:
       - 'compose.yaml'
       - 'package*.json'
       - 'tests/site.test.mjs'
+      - 'tests/publish.test.mjs'
       - 'scripts/publish.mjs'
       - '.github/workflows/site.yml'
   pull_request:
