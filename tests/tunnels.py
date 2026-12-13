@@ -520,17 +520,38 @@ wg_config="{client}"
     edit("add", 500, exit=remote)
     state.rmdir()
     assert request()["exits"] == []
-    edit("add", exit=remote)
+    # A worker with no credentials must offer only the no-auth method.
+    with socket.socket() as upstream:
+        upstream.bind((HOST, 0))
+        upstream.listen()
+        upstream.settimeout(4)
+        anonymous = dict(remote, socks=f"localhost:{upstream.getsockname()[1]}")
+        del anonymous["secret"]
+        edit("add", exit=anonymous)
+        with upstream.accept()[0] as peer:
+            peer.settimeout(4)
+            assert peer.makefile("rb").read(3) == bytes([5, 1, 0])
+    assert not request()["exits"][0]["has_credentials"]
+    edit("edit", exit=dict(remote, secret=""))
+    edit("edit", exit=remote)
+    assert request()["exits"][0]["has_credentials"]
     edit("add", 422, exit=remote)
     assert state.stat().st_mode & 0o077 == 0
     assert remote["secret"] not in json.dumps(request())
     edit("edit", 422, exit=dict(remote, socks=f"{HOST}:{port()}", secret=""))
     edit("edit", exit=dict(remote, city="Bergen", secret=""))
     assert request()["exits"][0]["worker"]["city"] == "Bergen"
+    assert request()["exits"][0]["has_credentials"]
+    edit("edit", 422, exit=remote, clear_credentials=True)
+    edit("edit", exit=dict(remote, secret=""), clear_credentials=True)
+    assert not request()["exits"][0]["has_credentials"]
+    assert remote["secret"] not in state.read_text()
     edit("edit", exit=dict(remote, secret="other:example-other-credential"))
+    assert request()["exits"][0]["has_credentials"]
     edit("edit", 422, exit=dict(remote, id="absent"))
     managed = dict(id="tunnel", city="Paris", country="fr", managed=True,
                    socks=f"{HOST}:{port()}", secret=(tmp / "a.conf").read_text())
+    edit("add", 422, exit=dict(managed, secret=""))
     edit("add", 422, exit=dict(managed, secret="invalid profile"))
     launch(WP, "-s", "-c", str(tmp / "a-peer.conf"))
     edit("add", exit=managed)

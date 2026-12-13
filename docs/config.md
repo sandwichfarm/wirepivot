@@ -30,7 +30,7 @@ With the [admin console](./admin.md#manage-exits) enabled, `[admin].web_exits` d
 
 The combined pool supports up to 128 exits. Each needs a unique **id** of up to 48 ASCII letters, numbers, underscores or hyphens and a unique **socks** address with port. The optional **city** and **country** labels are for display. Worker addresses can use service names in external mode.
 
-A managed worker requires **wg_config** and a loopback SOCKS address. Wirepivot generates independent credentials in an owner-only temporary wrapper for each worker. An external worker uses **auth_file** for credentials. This is mandatory for external addresses outside loopback. Passwords must contain 12–255 printable ASCII characters without spaces. Proxy and admin secrets are separate.
+A managed worker requires **wg_config** and a loopback SOCKS address. Wirepivot generates independent credentials in an owner-only temporary wrapper for each worker. For external SOCKS5 workers, omit **auth_file** to connect without authentication. Set it to an owner-only file containing `username:password` when the proxy requires authentication. Wirepivot only offers the configured method. Passwords must contain 12–255 printable ASCII characters without spaces. Proxy and admin secrets are separate.
 
 ## Tuning
 

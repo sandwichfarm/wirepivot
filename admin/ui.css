@@ -1304,6 +1304,17 @@ button.toggle[aria-checked="true"]:hover:enabled {
   border-radius: 5px;
   background: white;
 }
+.exit-editor .clear-credentials {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.exit-editor .clear-credentials input {
+  width: auto;
+  margin: 0;
+  accent-color: var(--blue);
+}
 .exit-editor textarea {
   font: 13px/1.5 var(--mono);
   resize: vertical;

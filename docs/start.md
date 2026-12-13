@@ -43,4 +43,4 @@ Keep worker lifecycle and keys outside the gateway by omitting wg_config. Replac
 
 <<< ../examples/external.toml
 
-For non-loopback upstreams set auth_file on each exit. Use a protected network and configure each external worker to route all requests and destination DNS through its tunnel.
+Set `auth_file` only for workers that require username and password authentication. Use a protected network and configure each external worker to route all requests and destination DNS through its tunnel.
