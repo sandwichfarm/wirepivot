@@ -325,14 +325,6 @@ impl Settings {
                     keys.insert(validate_wg(path)?),
                     "duplicate WireGuard identity"
                 );
-            } else {
-                ensure!(
-                    e.auth_file.is_some()
-                        || e.socks
-                            .parse::<SocketAddr>()
-                            .is_ok_and(|s| s.ip().is_loopback()),
-                    "remote upstream requires credentials"
-                );
             }
         }
         let base = Policy {

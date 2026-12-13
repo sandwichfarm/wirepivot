@@ -26,30 +26,47 @@ pub struct Definition {
     pub socks: String,
     pub managed: bool,
     // Profile contents or username:password. Never serialize this type to the API.
+    #[serde(default)]
     pub secret: String,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
-    Add { exit: Definition },
-    Edit { exit: Definition },
-    Remove { id: String },
+    Add {
+        exit: Definition,
+    },
+    Edit {
+        exit: Definition,
+        #[serde(default)]
+        clear_credentials: bool,
+    },
+    Remove {
+        id: String,
+    },
 }
 
 impl Edit {
     pub fn apply(self, mut entries: Vec<Definition>) -> Result<Vec<Definition>> {
         match self {
             Self::Add { exit } => entries.push(exit),
-            Self::Edit { mut exit } => {
+            Self::Edit {
+                mut exit,
+                clear_credentials,
+            } => {
                 let old = entries
                     .iter_mut()
                     .find(|e| e.id == exit.id)
                     .ok_or_else(|| anyhow::anyhow!("unknown exit"))?;
                 ensure!(old.managed == exit.managed, "cannot change exit type");
-                if exit.secret.is_empty() {
+                if clear_credentials {
                     ensure!(
-                        exit.managed || old.socks == exit.socks,
+                        !exit.managed && exit.secret.is_empty(),
+                        "invalid credential removal"
+                    );
+                } else if exit.secret.is_empty() {
+                    ensure!(
+                        exit.managed || old.secret.is_empty() || old.socks == exit.socks,
                         "re-enter credentials for a new address"
                     );
                     exit.secret = std::mem::take(&mut old.secret);
@@ -116,17 +133,26 @@ impl Inventory {
                         && entry.socks.len() <= 255,
                     "exit field too long"
                 );
-                let mut file = NamedTempFile::new()?;
-                file.write_all(entry.secret.as_bytes())?;
+                let mut wg_config = None;
+                let mut auth_file = None;
+                if entry.managed || !entry.secret.is_empty() {
+                    let mut file = NamedTempFile::new()?;
+                    file.write_all(entry.secret.as_bytes())?;
+                    if entry.managed {
+                        wg_config = Some(file.path().to_owned());
+                    } else {
+                        auth_file = Some(file.path().to_owned());
+                    }
+                    files.push(file);
+                }
                 cfg.exits.push(Exit {
                     id: entry.id.clone(),
                     city: entry.city.clone(),
                     country: entry.country.clone(),
                     socks: entry.socks.clone(),
-                    wg_config: entry.managed.then(|| file.path().to_owned()),
-                    auth_file: (!entry.managed).then(|| file.path().to_owned()),
+                    wg_config,
+                    auth_file,
                 });
-                files.push(file);
             }
         }
         let base = cfg.validate()?;

@@ -163,12 +163,12 @@ async fn status(State(app): State<App>) -> Json<Value> {
         .iter()
         .enumerate()
         .map(|(i, w)| {
-            let socks = current
-                .web
-                .iter()
-                .find(|e| enabled && e.id == w.id)
-                .map(|e| &e.socks);
-            json!({"worker":w,"state":p.state(i),"health":p.health(i),"web_socks":socks})
+            let entry = current.web.iter().find(|e| enabled && e.id == w.id);
+            json!({
+                "worker":w, "state":p.state(i), "health":p.health(i),
+                "web_socks":entry.map(|e| &e.socks),
+                "has_credentials":entry.is_some_and(|e| !e.managed && !e.secret.is_empty()),
+            })
         })
         .collect();
     Json(

@@ -247,7 +247,9 @@ fn configuration() {
     c.exits[0].socks = "127.0.0.1:99999".into();
     assert!(c.validate().is_err());
     c.exits[0].socks = "remote:1080".into();
-    assert!(c.validate().is_err());
+    c.validate().unwrap();
+    c.exits[0].socks = "192.0.2.1:1080".into();
+    c.validate().unwrap();
     c.exits[0].auth_file = Some(f.path().to_owned());
     c.validate().unwrap();
     c.listen = "0.0.0.0:1080".parse().unwrap();

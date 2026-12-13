@@ -17,4 +17,4 @@ The example uses a single unprivileged container with a managed worker for each 
 
 For a separate Compose project, declare proxies as an external network in that project. If an app must have no direct Internet route, attach it only to the internal network and verify its routes. Wirepivot does not enforce host firewall policy.
 
-To run each wireproxy separately, omit wg_config, configure a private authenticated SOCKS service per exit and point each socks address at its service name. See [existing wireproxies](./start.md#existing-wireproxies).
+To run each wireproxy separately, omit `wg_config` and point each `socks` address at a private SOCKS service. Set `auth_file` if that service requires credentials. See [existing wireproxies](./start.md#existing-wireproxies).

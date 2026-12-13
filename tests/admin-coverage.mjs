@@ -90,6 +90,12 @@ await page.route("**/*", async (route) => {
         state: "Warming",
         health: "Warming",
         web_socks: socks,
+        has_credentials:
+          !change.clear_credentials &&
+          Boolean(
+            change.exit.secret ||
+            data.exits.find((e) => e.worker.id === id)?.has_credentials,
+          ),
       };
       if (change.action === "add") data.exits.push(item);
       else data.exits[data.exits.findIndex((e) => e.worker.id === id)] = item;
@@ -248,17 +254,33 @@ try {
     .getByLabel("Worker type")
     .selectOption({ label: "External SOCKS5" });
   await page.getByLabel("SOCKS address").fill("127.0.0.1:19000");
-  await page.getByLabel("SOCKS credentials").fill("dummy:example-password");
+  const credentials = page.getByLabel("SOCKS credentials");
+  assert.equal(await credentials.inputValue(), "");
+  assert.equal(await credentials.evaluate((el) => el.required), false);
   nextError = 422;
   await click("Save exit");
   await visible("Check the exit ID");
   await click("Save exit");
   await visible("Exit pool updated");
   await click("Edit exit");
-  assert.equal(await page.getByLabel("SOCKS credentials").inputValue(), "");
+  assert.equal(data.exits[0].has_credentials, false);
+  await credentials.fill("dummy:example-password");
+  await click("Save exit");
+  await click("Edit exit");
+  assert.equal(await credentials.inputValue(), "");
+  await visible("Leave blank to keep");
   await page.getByLabel("City").fill("Tokyo");
   await click("Save exit");
   await visible("Tokyo");
+  assert.equal(data.exits[0].has_credentials, true);
+  await click("Edit exit");
+  await page.getByLabel("SOCKS address").fill("proxy.example.org:1080");
+  assert.equal(await credentials.evaluate((el) => el.required), true);
+  await page.getByLabel("Remove saved credentials").check();
+  assert.ok(await credentials.isDisabled());
+  await click("Save exit");
+  await visible("proxy.example.org:1080");
+  assert.equal(data.exits[0].has_credentials, false);
   await click("Remove");
   await click("Confirm removal");
   await visible("No exits configured");

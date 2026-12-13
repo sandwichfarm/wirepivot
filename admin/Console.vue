@@ -73,13 +73,16 @@ const selected = ref(0),
   filter = ref("All"),
   range = ref("1h");
 const exits = computed(() =>
-  snapshot.value.exits.map(({ worker, state, health, web_socks }) => ({
-    web_socks,
-    ...worker,
-    health,
-    state,
-    cc: worker.country.toLowerCase(),
-  })),
+  snapshot.value.exits.map(
+    ({ worker, state, health, web_socks, has_credentials }) => ({
+      has_credentials,
+      web_socks,
+      ...worker,
+      health,
+      state,
+      cc: worker.country.toLowerCase(),
+    }),
+  ),
 );
 const focus = computed(() => exits.value[selected.value]);
 const ready = computed(() => exits.value.filter((e) => e.state === "Ready"));
@@ -132,6 +135,7 @@ function editExit(
   go("Exits");
   editor.value = {
     action,
+    clearCredentials: false,
     exit: {
       id: source.id,
       city: source.city,
@@ -146,6 +150,7 @@ async function applyExit() {
   const { action, exit } = editor.value;
   const change =
     action === "remove" ? { action, id: exit.id } : { action, exit };
+  if (editor.value.clearCredentials) change.clear_credentials = true;
   if (await sync("exits", { revision: rev.value, change })) {
     selected.value = Math.max(
       0,
@@ -809,24 +814,51 @@ async function copy() {
                   >Include numeric DNS, one peer and a default route.</small
                 >
               </label>
-              <label class="full" v-else
-                >SOCKS credentials
-                <input
-                  type="password"
-                  v-model="editor.exit.secret"
-                  autocomplete="new-password"
-                  :required="
-                    editor.action === 'add' ||
-                    editor.exit.socks !== focus.web_socks
-                  "
-                  placeholder="username:password"
-                />
-                <small>Use a password of at least 12 characters.</small>
-              </label>
+              <div v-else class="full">
+                <label
+                  >SOCKS credentials
+                  <small
+                    v-if="editor.action === 'add' || !focus.has_credentials"
+                    >Optional</small
+                  >
+                  <input
+                    type="password"
+                    v-model="editor.exit.secret"
+                    autocomplete="new-password"
+                    :disabled="editor.clearCredentials"
+                    :required="
+                      editor.action === 'edit' &&
+                      focus.has_credentials &&
+                      !editor.clearCredentials &&
+                      editor.exit.socks !== focus.web_socks
+                    "
+                    placeholder="username:password"
+                  />
+                </label>
+                <template
+                  v-if="editor.action === 'edit' && focus.has_credentials"
+                >
+                  <small v-if="!editor.clearCredentials">{{
+                    editor.exit.socks === focus.web_socks
+                      ? "Leave blank to keep the saved credentials."
+                      : "Enter credentials for the new address or remove the saved credentials."
+                  }}</small>
+                  <label class="clear-credentials"
+                    ><input
+                      type="checkbox"
+                      v-model="editor.clearCredentials"
+                      @change="editor.exit.secret = ''"
+                    />Remove saved credentials</label
+                  >
+                </template>
+                <small v-else
+                  >Leave blank if the proxy requires no authentication.
+                  Otherwise, use a password of at least 12 characters.</small
+                >
+              </div>
             </div>
-            <p v-if="editor.action === 'edit'">
-              Leave the secret blank to keep it. A new external address requires
-              fresh credentials.
+            <p v-if="editor.action === 'edit' && editor.exit.managed">
+              Leave the profile blank to keep the current one.
             </p>
           </template>
           <div class="alert">

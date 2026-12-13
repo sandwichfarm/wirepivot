@@ -23,8 +23,8 @@ Open the exact configured IP and port in a browser. Use SSH local forwarding to 
 When the console is enabled, **Exits → Add exit** is available by default. You can start with an empty pool. The gateway refuses proxy requests until an exit passes its health checks.
 
 - For WireGuard, configure the trusted `wireproxy` executable at startup. Choose a unique loopback address and port and paste one complete profile. Include numeric tunnel DNS, a single peer and a default route.
-- For an external SOCKS5 worker, enter its address and `username:password`. Use a password of 12–255 printable ASCII characters without spaces.
-- Exits from TOML or `WIREPIVOT_EXITS` appear as **Startup**. Change their definitions at the source. You can edit or remove **Admin** exits here. Leave the secret blank when editing to keep it. Changing an external address requires fresh credentials.
+- For an external SOCKS5 worker, enter its address. Leave credentials blank for a proxy that accepts unauthenticated connections. Otherwise enter `username:password` with a password of 12–255 printable ASCII characters without spaces.
+- Exits from TOML or `WIREPIVOT_EXITS` appear as **Startup**. Change their definitions at the source. You can edit or remove **Admin** exits here. Leave the secret blank when editing to keep it. Select **Remove saved credentials** to switch to unauthenticated SOCKS5. When changing the address of an authenticated worker, enter fresh credentials or explicitly remove them.
 
 Saving an exit validates the combined pool and updates the state file atomically. The gateway pauses admission, lets streams finish for up to `drain_seconds`, then stops the old workers and starts the new pool. Streams remaining at the deadline close. New workers must pass their health checks. Removing the last exit leaves the console available.
 
