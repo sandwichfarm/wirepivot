@@ -301,14 +301,19 @@ pub fn notable(line: &str) -> bool {
         .any(|s| line.contains(s))
 }
 async fn log(id: String, stream: impl AsyncRead + Unpin) {
-    let mut lines = BufReader::new(stream).lines();
+    // Read to EOF whatever the bytes are. Closing the pipe early would stop the worker.
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
     let mut window = (Instant::now(), 0);
-    while let Ok(Some(line)) = lines.next_line().await {
+    while reader.read_until(b'\n', &mut buf).await.unwrap_or(0) > 0 {
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end();
         crate::admin::reset_counter(&mut window);
-        window.1 += u32::from(notable(&line));
-        if notable(&line) && window.1 <= 30 {
+        window.1 += u32::from(notable(line));
+        if notable(line) && window.1 <= 30 {
             crate::pool::note(format_args!("{id}: {line}"))
         }
+        buf.clear();
     }
 }
 pub fn restart_delay(delay: u64, uptime: Duration) -> u64 {

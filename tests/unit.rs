@@ -827,3 +827,49 @@ fn reconfigure_keeps_surviving_choice() {
     p.fail(0, generation, "worker stopped");
     assert_eq!(p.state(0), Health::Down);
 }
+
+#[tokio::test]
+async fn replacements_wait_for_draining_workers() {
+    use wirepivot::worker::{Backend, Runtime, connector};
+    let settings: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='127.0.0.1:9'",
+    )
+    .unwrap();
+    let old = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let new = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let p = pool(Mode::Failover);
+    p.lock().unwrap().workers[1].backend = Some(new.clone());
+    let runtime = Arc::new(Runtime {
+        urls: vec![],
+        tls: connector(&settings).unwrap(),
+        drain: Duration::from_secs(5),
+    });
+    let failed = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(
+        old.clone()
+            .run(p.clone(), vec![], runtime.clone(), failed.clone()),
+    );
+    // The old worker still carries a stream when it is retired.
+    old.enter();
+    old.retire();
+    tokio::spawn(
+        new.clone()
+            .run(p.clone(), vec![old.clone()], runtime, failed),
+    );
+    let checks = || p.lock().unwrap().workers[1].history.len();
+    let before = checks();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(checks(), before);
+    assert!(!old.is_stopped());
+    old.leave();
+    old.stopped().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while checks() == before {
+            tokio::time::sleep(Duration::from_millis(20)).await
+        }
+    })
+    .await
+    .unwrap();
+    new.retire();
+    new.stopped().await;
+}
