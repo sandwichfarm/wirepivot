@@ -77,6 +77,7 @@ pub struct Tuning {
     pub interval: u64,
     pub timeout: u64,
     pub passes: u64,
+    pub failures: u64,
     pub hold: u64,
     pub total: u64,
     pub limit: u64,
@@ -91,6 +92,7 @@ impl Default for Tuning {
             interval: 5,
             timeout: 2,
             passes: 2,
+            failures: 2,
             hold: 10,
             total: 4096,
             limit: 1024,
@@ -130,6 +132,7 @@ impl Policy {
                 && t.timeout < t.interval
                 && t.interval <= 300
                 && (1..=20).contains(&t.passes)
+                && (1..=20).contains(&t.failures)
                 && t.hold <= 3600,
             "invalid health thresholds"
         );

@@ -252,9 +252,9 @@ try {
   await fill(0, 1);
   await visible("probe timeout must be shorter");
   await fill(0, 6);
-  await fill(4, 100);
+  await fill(5, 100);
   await visible("per-exit limit exceeds");
-  await fill(4, 4000);
+  await fill(5, 4000);
   await click("Review changes");
   await visible("Validation passed");
   nextError = 422;

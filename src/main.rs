@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use wirepivot::{admin, config, pool, worker};
+use wirepivot::{admin, config, pool};
 
 use anyhow::{Context, Result, ensure};
 use config::Settings;
@@ -45,14 +45,14 @@ async fn main() -> Result<()> {
         .map(|a| Saved::load(&a.state_file))
         .transpose()?
         .flatten();
-    let initial = Inventory::prepare(cfg.clone(), saved).await?;
-    let (current, mut changes) = tokio::sync::watch::channel(initial);
+    let (initial, plan) = Inventory::prepare(cfg.clone(), saved, None).await?;
+    let service = initial.service.clone();
+    let (current, _) = tokio::sync::watch::channel(initial);
     let control = cfg
         .admin
         .as_ref()
         .map(|_| admin::Control::create(cfg.clone(), current.clone()))
         .transpose()?;
-    let tls = worker::connector(&cfg)?;
     let clients = config::networks(&cfg.clients)?;
     if action == "check" {
         println!("configuration valid");
@@ -72,75 +72,61 @@ async fn main() -> Result<()> {
                 .await;
         });
     }
-    let urls = cfg
-        .probe_urls
-        .iter()
-        .map(|s| config::probe(s))
-        .collect::<Result<Vec<_>>>()?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut tick = interval(Duration::from_secs(5));
+    let pool = service.pool.clone();
+    let exits = pool.lock().unwrap().workers.len();
+    plan.activate(&service);
+    eprintln!("wirepivot listening on {} with {exits} exits", cfg.listen);
+    // Exit edits swap workers inside the pool. The listener keeps accepting throughout.
+    let mut sessions = JoinSet::new();
     loop {
-        let inventory = changes.borrow_and_update().clone();
-        let service = &inventory.service;
-        let mut background = JoinSet::new();
-        for (i, b) in service.exits.iter().enumerate() {
-            if service.pool.lock().unwrap().workers[i].managed {
-                background.spawn(b.clone().supervise(service.pool.clone(), i));
+        tokio::select! {
+            _ = term.recv() => break,
+            _ = interrupt.recv() => break,
+            _ = service.failed.notified() => anyhow::bail!("background service stopped"),
+            _ = admin_task.join_next(), if has_admin => anyhow::bail!("admin service stopped"),
+            _ = sessions.join_next(), if !sessions.is_empty() => (),
+            _ = tick.tick() => {
+                let mut p = pool.lock().unwrap();
+                let active = p.active;
+                p.samples.push_front((now(),active));
+                p.samples.truncate(17280);
+                p.throughput = service.traffic.swap(0,Ordering::Relaxed) as f64 * 8. / 5_000_000.;
             }
-            background.spawn(
-                b.clone()
-                    .monitor(service.pool.clone(), i, urls.clone(), tls.clone()),
-            );
-        }
-        eprintln!(
-            "wirepivot listening on {} with {} exits",
-            cfg.listen,
-            service.exits.len()
-        );
-        let mut sessions = JoinSet::new();
-        let reload = loop {
-            tokio::select! {
-                _ = term.recv() => break false,
-                _ = interrupt.recv() => break false,
-                _ = changes.changed() => break true,
-                _ = background.join_next(), if !background.is_empty() => anyhow::bail!("background service stopped"),
-                _ = admin_task.join_next(), if has_admin => anyhow::bail!("admin service stopped"),
-                _ = sessions.join_next(), if !sessions.is_empty() => (),
-                _ = tick.tick() => {
-                    let mut p = service.pool.lock().unwrap();
-                    let active = p.active;
-                    p.samples.push_front((now(),active));
-                    p.samples.truncate(17280);
-                    p.throughput = service.traffic.swap(0,Ordering::Relaxed) as f64 * 8. / 5_000_000.;
+            result = listener.accept() => {
+                let Ok((socket,peer)) = result else {
+                    sleep(Duration::from_millis(100)).await;
+                    continue
+                };
+                if !clients.is_empty() && !clients.iter().any(|net|net.contains(&peer.ip().to_canonical())) {
+                    continue
                 }
-                result = listener.accept() => {
-                    let Ok((socket,peer)) = result else {
-                        sleep(Duration::from_millis(100)).await;
-                        continue
-                    };
-                    if !clients.is_empty() && !clients.iter().any(|net|net.contains(&peer.ip().to_canonical())) {
-                        continue
-                    }
-                    if sessions.len() >= service.pool.lock().unwrap().policy.tuning.total as usize {
-                        continue
-                    }
-                    let svc = service.clone();
-                    sessions.spawn(async move { let _ = svc.serve(socket).await; });
+                if sessions.len() >= pool.lock().unwrap().policy.tuning.total as usize {
+                    continue
                 }
+                let svc = service.clone();
+                sessions.spawn(async move { let _ = svc.serve(socket).await; });
             }
-        };
-        // Never run two generations of a WireGuard identity simultaneously.
-        // Keep admin available during the bounded drain and worker replacement.
-        let _ = timeout(
-            Duration::from_secs(cfg.drain_seconds.unwrap_or(30)),
-            sessions.join_all(),
-        )
-        .await;
-        background.shutdown().await;
-        if !reload {
-            break;
         }
+    }
+    let _ = timeout(
+        Duration::from_secs(cfg.drain_seconds.unwrap_or(30)),
+        sessions.join_all(),
+    )
+    .await;
+    // Never leave a worker running after the gateway that supervised it.
+    let backends: Vec<_> = pool
+        .lock()
+        .unwrap()
+        .workers
+        .iter()
+        .filter_map(|w| w.backend.clone())
+        .collect();
+    backends.iter().for_each(|b| b.retire());
+    for b in backends {
+        b.stopped().await
     }
     drop(listener);
     if has_admin {

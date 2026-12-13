@@ -2,7 +2,7 @@ use crate::{
     config::{self, Policy, Settings},
     endpoint,
     inventory::{Edit, Inventory, Saved},
-    pool::{Health, now},
+    pool::{Health, Worker, now},
     protocol::equal,
 };
 use anyhow::{Result, ensure};
@@ -79,11 +79,12 @@ impl Control {
         data.web_exits = edit
             .apply(data.web_exits)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-        let next = Inventory::prepare(self.cfg.clone(), Some(data))
+        let (next, plan) = Inventory::prepare(self.cfg.clone(), Some(data), Some(&current))
             .await
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-        let policy = next.service.pool.lock().unwrap().policy.clone();
-        self.save(next.saved(policy)).await?;
+        self.save(next.saved(plan.policy.clone())).await?;
+        // Only changed exits restart. The others keep serving their sessions.
+        plan.activate(&next.service);
         self.current.send_replace(next);
         Ok(Json(json!({"ok":true})))
     }
@@ -125,11 +126,15 @@ impl Control {
         }
         policy.revision = policy.revision.checked_add(1).ok_or(StatusCode::CONFLICT)?;
         self.save(current.saved(policy.clone())).await?;
-        service.pool.lock().unwrap().install(policy);
-        for worker in &service.exits {
-            worker.wake.notify_one()
-        }
+        let mut p = service.pool.lock().unwrap();
+        p.install(policy);
+        wake(&p.workers);
         Ok(Json(json!({"ok":true})))
+    }
+}
+fn wake(workers: &[Worker]) {
+    for b in workers.iter().filter_map(|w| w.backend.as_ref()) {
+        b.wake.notify_one()
     }
 }
 pub fn reset_counter(counter: &mut (Instant, u32)) {
@@ -216,9 +221,7 @@ async fn change(State(app): State<App>, Json(data): Json<Change>) -> Api {
     let service = &current.service;
     let mut p = service.pool.lock().unwrap();
     if data.action == "probe" && data.id.is_none() {
-        for b in &service.exits {
-            b.wake.notify_one()
-        }
+        wake(&p.workers)
     } else {
         let i = p
             .workers
@@ -226,7 +229,7 @@ async fn change(State(app): State<App>, Json(data): Json<Change>) -> Api {
             .position(|w| Some(&w.id) == data.id.as_ref())
             .ok_or(StatusCode::NOT_FOUND)?;
         match data.action.as_str() {
-            "probe" => service.exits[i].wake.notify_one(),
+            "probe" => wake(&p.workers[i..=i]),
             "drain" | "resume" => p
                 .drain(i, data.action == "drain")
                 .map_err(|_| StatusCode::CONFLICT)?,

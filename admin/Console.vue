@@ -51,6 +51,7 @@ const fields = {
   interval: "Probe interval",
   timeout: "Probe timeout",
   passes: "Passes to recover",
+  failures: "Failures to remove",
   hold: "Failback delay",
   total: "Total connections",
   limit: "Connections per exit",
@@ -173,7 +174,7 @@ async function applyExit() {
       0,
       exits.value.findIndex((e) => e.id === exit.id),
     );
-    notice.value = "Exit pool updated. Workers are restarting.";
+    notice.value = "Exit pool updated. Changed exits are restarting.";
   }
 }
 function signOut() {
@@ -1012,8 +1013,9 @@ async function copy() {
             </p>
           </template>
           <div class="alert">
-            <Info />Saving drains active streams up to the configured timeout
-            and restarts the exit pool. Routing pauses until health checks pass.
+            <Info />Saving restarts only this exit. Its streams drain up to the
+            configured timeout, and it routes again once health checks pass.
+            Other exits keep serving.
           </div>
           <div class="flex">
             <button
@@ -1289,7 +1291,7 @@ async function copy() {
           <section
             class="panel padded"
             v-for="(set, i) in [
-              ['interval', 'timeout', 'passes', 'hold'],
+              ['interval', 'timeout', 'passes', 'failures', 'hold'],
               ['total', 'limit', 'budget', 'idle'],
             ]"
           >
@@ -1306,7 +1308,9 @@ async function copy() {
                 >{{ fields[k]
                 }}<span
                   ><input type="number" min="1" v-model.number="draft[k]" />{{
-                    ["passes", "total", "limit"].includes(k) ? "" : "s"
+                    ["passes", "failures", "total", "limit"].includes(k)
+                      ? ""
+                      : "s"
                   }}</span
                 ></label
               >
@@ -1315,7 +1319,7 @@ async function copy() {
               <Info />{{
                 i
                   ? "When an exit reaches capacity, new connections use a ready spare."
-                  : "Failed checks remove an exit immediately. Failback delay applies to priority routing."
+                  : "Consecutive failed checks remove a ready exit. A stopped worker is removed at once. Failback delay applies to priority routing."
               }}
             </div>
           </section>

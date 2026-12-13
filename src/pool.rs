@@ -1,15 +1,23 @@
-use crate::config::{Mode, Policy};
+use crate::{
+    config::{Mode, Policy},
+    worker::Backend,
+};
 use anyhow::{Result, ensure};
 use rand::Rng;
 use serde::Serialize;
 use std::{
     collections::VecDeque,
+    io::Write,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::Instant;
 
 pub type Shared = Arc<Mutex<Pool>>;
+// Logging must never panic, in particular while the pool lock is held.
+pub fn note(line: std::fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -45,6 +53,9 @@ pub struct Worker {
     pub draining: bool,
     #[serde(skip)]
     pub failures: u32,
+    // Unchanged exits keep the same backend, and so their health, across edits.
+    #[serde(skip)]
+    pub backend: Option<Arc<Backend>>,
 }
 impl Worker {
     pub fn new(id: String, city: String, country: String, managed: bool) -> Self {
@@ -62,6 +73,7 @@ impl Worker {
             generation: 0,
             draining: false,
             failures: 0,
+            backend: None,
         }
     }
 }
@@ -99,6 +111,7 @@ impl Pool {
     }
     pub fn event(&mut self, i: Option<usize>, kind: &'static str, reason: String) {
         let who = i.map_or_else(|| "Gateway".to_owned(), |idx| self.workers[idx].id.clone());
+        note(format_args!("{kind}: {who}: {reason}"));
         self.events.push_front(Event(now(), kind, who, reason));
         self.events.truncate(128)
     }
@@ -116,6 +129,23 @@ impl Pool {
         self.policy = p;
         self.until = None;
         self.last = None;
+    }
+    pub fn find(&self, backend: &Arc<Backend>) -> Option<usize> {
+        self.workers
+            .iter()
+            .position(|w| w.backend.as_ref().is_some_and(|b| Arc::ptr_eq(b, backend)))
+    }
+    // Replace the exit list while keeping sessions, counters and the current
+    // random-time choice for exits that survive the edit.
+    pub fn reconfigure(&mut self, workers: Vec<Worker>, policy: Policy) {
+        let (last, until) = (
+            self.last.and_then(|i| self.workers[i].backend.clone()),
+            self.until,
+        );
+        self.workers = workers;
+        self.install(policy);
+        self.last = last.and_then(|b| self.find(&b));
+        self.until = self.last.and(until);
     }
     pub fn state(&self, i: usize) -> Health {
         let w = &self.workers[i];
@@ -168,35 +198,53 @@ impl Pool {
         Ok(())
     }
     pub fn observe(&mut self, i: usize, generation: u64, ms: Option<u64>, reason: &str) {
+        self.record(i, generation, ms, reason, false)
+    }
+    // A stopped worker cannot pass a probe, so it is removed at once.
+    pub fn fail(&mut self, i: usize, generation: u64, reason: &str) {
+        self.record(i, generation, None, reason, true)
+    }
+    fn record(&mut self, i: usize, generation: u64, ms: Option<u64>, reason: &str, hard: bool) {
         if self.workers[i].generation != generation {
             return;
         }
         let before = self.state(i);
+        let t = &self.policy.tuning;
+        let (interval, passes, limit) = (t.interval, t.passes, t.failures);
         let w = &mut self.workers[i];
-        let t = Instant::now();
-        if w.last.is_some_and(|v| {
-            t.duration_since(v) > Duration::from_secs(self.policy.tuning.interval * 2)
-        }) {
+        let now_t = Instant::now();
+        if w.last
+            .is_some_and(|v| now_t.duration_since(v) > Duration::from_secs(interval * 2))
+        {
             w.checks = 0;
             w.since = None;
         }
-        w.last = Some(t);
+        w.last = Some(now_t);
         w.ms = ms;
         w.history.push_front((now(), ms.is_some()));
         w.history.truncate(4096);
         if ms.is_some() {
             w.failures = 0;
-            w.checks = (w.checks + 1).min(self.policy.tuning.passes);
-            if w.checks >= self.policy.tuning.passes {
-                w.since.get_or_insert(t);
+            w.checks = (w.checks + 1).min(passes);
+            if w.checks >= passes {
+                w.since.get_or_insert(now_t);
             }
         } else {
             w.checks = 0;
-            w.since = None;
             w.failures = w.failures.saturating_add(1);
-            w.generation += 1;
-            if self.last == Some(i) {
-                self.until = None
+            // A ready exit tolerates isolated failures up to the configured limit.
+            if hard || w.since.is_none() || u64::from(w.failures) >= limit {
+                w.since = None;
+                w.generation += 1;
+                if self.last == Some(i) {
+                    self.until = None
+                }
+            } else {
+                let id = &w.id;
+                note(format_args!(
+                    "Health: {id}: {reason} ({} of {limit})",
+                    w.failures
+                ));
             }
         }
         let after = self.state(i);
@@ -272,6 +320,7 @@ impl Pool {
 pub struct Lease {
     pub index: usize,
     pub generation: u64,
+    pub backend: Option<Arc<Backend>>,
     pool: Shared,
 }
 impl Lease {
@@ -281,9 +330,12 @@ impl Lease {
         p.active += 1;
         let w = &mut p.workers[index];
         w.count += 1;
+        let backend = w.backend.clone();
+        backend.iter().for_each(|b| b.enter());
         Some(Self {
             index,
             generation: w.generation,
+            backend,
             pool: pool.clone(),
         })
     }
@@ -292,6 +344,14 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut p = self.pool.lock().unwrap();
         p.active -= 1;
-        p.workers[self.index].count -= 1
+        // A replaced exit's sessions no longer count against its successor.
+        let i = self
+            .backend
+            .as_ref()
+            .map_or(Some(self.index), |b| p.find(b));
+        if let Some(i) = i {
+            p.workers[i].count -= 1
+        }
+        self.backend.iter().for_each(|b| b.leave());
     }
 }

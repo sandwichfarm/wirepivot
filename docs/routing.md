@@ -15,7 +15,7 @@ Eligibility requires fresh health evidence, remaining capacity and an enabled ex
 
 Every worker starts together. Independent HTTPS requests traverse each worker’s SOCKS5 listener, including standbys. A successful response from any configured target counts for that round. Set more than one independent URL to avoid a single monitoring outage taking every exit out of service.
 
-New or recovering exits require consecutive successful rounds. A failed round, worker exit, hard upstream error or stale health removes an exit from new assignments. The freshness bound is twice the configured interval. Failed checks and child restarts use jittered backoff capped at 60 seconds. A dead managed child is restarted. External processes require their own supervisor.
+New or recovering exits require consecutive successful rounds. A ready exit leaves new assignments after `failures` consecutive failed rounds or hard upstream errors, after its worker exits, or when its health goes stale. Workers report their output to the gateway log with routine WireGuard lines filtered and a budget of 30 lines a minute each. Health and configuration events are logged too. The freshness bound is twice the configured interval. Failed checks and child restarts use jittered backoff capped at 60 seconds. A dead managed child is restarted. External processes require their own supervisor.
 
 ## During a switch
 

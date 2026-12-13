@@ -23,6 +23,7 @@ export const data = {
       interval: 5,
       timeout: 2,
       passes: 2,
+      failures: 2,
       hold: 10,
       budget: 4,
       idle: 300,

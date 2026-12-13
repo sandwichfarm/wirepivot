@@ -4,14 +4,16 @@ use crate::{
     gateway::Gateway,
     pool::{Pool, Worker},
     protocol::Access,
-    worker::Backend,
+    worker::{self, Backend, Runtime},
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     io::Write,
     path::Path,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -121,8 +123,53 @@ pub struct Inventory {
     pub service: Arc<Gateway>,
     pub web: Vec<Definition>,
     pub client_endpoint: Mutex<String>,
-    // Managed workers need these same private paths when supervised and restarted.
-    _files: Vec<NamedTempFile>,
+}
+// Changes that take effect when a prepared inventory goes live.
+pub struct Plan {
+    pub policy: Policy,
+    workers: Option<Vec<Worker>>,
+    start: Vec<Arc<Backend>>,
+    retire: Vec<Arc<Backend>>,
+    runtime: Arc<Runtime>,
+}
+impl Plan {
+    // Swap the exit list in one step. Surviving exits keep their live state,
+    // and new workers for a WireGuard identity wait for the old one to stop.
+    pub fn activate(self, service: &Gateway) {
+        if let Some(mut workers) = self.workers {
+            let mut p = service.pool.lock().unwrap();
+            for w in &mut workers {
+                if let Some(i) = w.backend.as_ref().and_then(|b| p.find(b)) {
+                    let (city, country) =
+                        (std::mem::take(&mut w.city), std::mem::take(&mut w.country));
+                    *w = Worker {
+                        city,
+                        country,
+                        ..p.workers[i].clone()
+                    };
+                }
+            }
+            p.reconfigure(workers, self.policy);
+        }
+        // A WireGuard identity or worker port may belong to any draining worker,
+        // including one removed by an earlier edit, so new workers wait for all of them.
+        let mut retiring = service.retiring.lock().unwrap();
+        retiring.retain(|b| !b.is_stopped());
+        for b in self.retire {
+            b.retire();
+            retiring.push(b)
+        }
+        for b in self.start {
+            let pool = service.pool.clone();
+            let (runtime, failed) = (self.runtime.clone(), service.failed.clone());
+            let after = retiring
+                .iter()
+                .filter(|o| b.managed() && o.managed())
+                .cloned()
+                .collect();
+            tokio::spawn(b.run(pool, after, runtime, failed));
+        }
+    }
 }
 impl Inventory {
     pub fn saved(&self, policy: Policy) -> Saved {
@@ -133,12 +180,16 @@ impl Inventory {
         }
     }
 
-    pub async fn prepare(mut cfg: Settings, saved: Option<Saved>) -> Result<Arc<Self>> {
+    pub async fn prepare(
+        mut cfg: Settings,
+        saved: Option<Saved>,
+        previous: Option<&Inventory>,
+    ) -> Result<(Arc<Self>, Plan)> {
         let (policy, web, client_endpoint) = match saved {
             Some(data) => (Some(data.policy), data.web_exits, data.client_endpoint),
             None => (None, Vec::new(), String::new()),
         };
-        let mut files = Vec::new();
+        let mut files = HashMap::new();
         if cfg.admin.as_ref().is_some_and(|a| a.web_exits) {
             ensure!(cfg.exits.len() + web.len() <= 128, "too many exits");
             for entry in &web {
@@ -158,7 +209,7 @@ impl Inventory {
                     } else {
                         auth_file = Some(file.path().to_owned());
                     }
-                    files.push(file);
+                    files.insert(entry.id.clone(), file);
                 }
                 cfg.exits.push(Exit {
                     id: entry.id.clone(),
@@ -181,32 +232,80 @@ impl Inventory {
             }
         }
         policy.validate(&base.order)?;
-        let mut exits = Vec::new();
+        let old: Vec<Arc<Backend>> = previous.map_or_else(Vec::new, |inv| {
+            let p = inv.service.pool.lock().unwrap();
+            p.workers.iter().filter_map(|w| w.backend.clone()).collect()
+        });
         let mut workers = Vec::new();
+        let mut start = Vec::new();
         for (i, e) in cfg.exits.iter().enumerate() {
-            exits.push(Arc::new(Backend::prepare(&cfg, i).await?));
-            workers.push(Worker::new(
+            let key = Backend::key(&cfg, i)?;
+            let same = old.iter().find(|b| b.id == e.id && b.key == key).cloned();
+            let backend = match same {
+                Some(b) => b,
+                None => {
+                    let mut b = Backend::prepare(&cfg, i).await?;
+                    b.keep(files.remove(&e.id));
+                    let b = Arc::new(b);
+                    start.push(b.clone());
+                    b
+                }
+            };
+            let mut w = Worker::new(
                 e.id.clone(),
                 e.city.clone(),
                 e.country.clone(),
-                e.wg_config.is_some(),
-            ));
+                backend.managed(),
+            );
+            w.backend = Some(backend);
+            workers.push(w);
         }
-        let service = Arc::new(Gateway {
-            pool: Arc::new(Mutex::new(Pool::new(policy, workers))),
-            exits,
-            traffic: AtomicU64::new(0),
-            access: Access {
-                auth: cfg.client_auth.as_deref().map(config::auth).transpose()?,
-                domains: cfg.allow_domains,
-                private: config::networks(&cfg.allow_private)?,
-            },
+        let retire = old
+            .into_iter()
+            .filter(|o| {
+                !workers
+                    .iter()
+                    .any(|w| w.backend.as_ref().is_some_and(|b| Arc::ptr_eq(b, o)))
+            })
+            .collect();
+        let runtime = Arc::new(Runtime {
+            urls: cfg
+                .probe_urls
+                .iter()
+                .map(|s| config::probe(s))
+                .collect::<Result<_>>()?,
+            tls: worker::connector(&cfg)?,
+            drain: Duration::from_secs(cfg.drain_seconds.unwrap_or(30)),
         });
-        Ok(Arc::new(Self {
-            service,
-            web,
-            _files: files,
-            client_endpoint: Mutex::new(client_endpoint),
-        }))
+        let (service, workers) = match previous {
+            Some(inv) => (inv.service.clone(), Some(workers)),
+            None => {
+                let access = Access {
+                    auth: cfg.client_auth.as_deref().map(config::auth).transpose()?,
+                    domains: cfg.allow_domains,
+                    private: config::networks(&cfg.allow_private)?,
+                };
+                let pool = Pool::new(policy.clone(), workers);
+                (
+                    Arc::new(Gateway::new(Arc::new(Mutex::new(pool)), access)),
+                    None,
+                )
+            }
+        };
+        let plan = Plan {
+            policy,
+            workers,
+            start,
+            retire,
+            runtime,
+        };
+        Ok((
+            Arc::new(Self {
+                service,
+                web,
+                client_endpoint: Mutex::new(client_endpoint),
+            }),
+            plan,
+        ))
     }
 }
