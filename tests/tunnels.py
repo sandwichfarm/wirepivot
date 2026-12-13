@@ -468,7 +468,9 @@ wg_config="{client}"
     check_admin("/readyz", 503)
     request("policy", request()["policy"], 503)
     connect(fail=True)
-    for _ in range(30):
+    # The long run outlives the one-minute window containing the earlier
+    # failed login. With a fresh counter, attempt 31 is the first 429.
+    for _ in range(31):
         c = http.client.HTTPConnection(HOST, api, timeout=3)
         c.request("GET", "/api/status")
         result = c.getresponse()
