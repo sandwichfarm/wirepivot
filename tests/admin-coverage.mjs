@@ -103,6 +103,12 @@ await page.route("**/*", async (route) => {
     data.policy.order = data.exits.map((e) => e.worker.id);
     data.policy.revision++;
   }
+  if (path === "/api/endpoint") {
+    const { previous, value } = request.postDataJSON();
+    assert.equal(previous, data.client_endpoint);
+    data.client_endpoint = value;
+    data.endpoint = value || data.automatic_endpoint;
+  }
   if (path === "/api/policy") {
     data.policy = request.postDataJSON();
     data.policy.revision++;
@@ -137,6 +143,36 @@ try {
   await click("Copy endpoint");
   assert.equal(await page.evaluate(() => window.copied), data.endpoint);
   await page.clock.fastForward(1700);
+  await click("Edit client endpoint");
+  await visible("Listen address");
+  await visible("192.0.2.10");
+  await page.getByText("How do I connect from another device?").click();
+  await visible("For containers on the same network");
+  const address = page.getByLabel("Client address");
+  await address.fill("invalid");
+  nextError = 422;
+  await click("Save endpoint");
+  await visible("Enter a hostname or IP and port, such as");
+  await address.fill("proxy.example.org:3128");
+  nextError = 409;
+  await click("Save endpoint");
+  await visible("client endpoint changed elsewhere");
+  await click("Cancel");
+  await click("Edit client endpoint");
+  assert.equal(await address.inputValue(), "");
+  await address.fill("proxy.example.org:3128");
+  await click("Save endpoint");
+  await visible("Client endpoint updated");
+  await click("Copy endpoint");
+  assert.equal(
+    await page.evaluate(() => window.copied),
+    "proxy.example.org:3128",
+  );
+  await click("Edit client endpoint");
+  await click("Use automatic");
+  await click("Save endpoint");
+  await visible("Client endpoint updated");
+  assert.equal(data.endpoint, data.listen);
   await page.evaluate(() => {
     navigator.clipboard.writeText = () => {
       throw Error("denied");
@@ -144,6 +180,24 @@ try {
   });
   await click("Copy endpoint");
   await visible("Proxy address");
+  const original = { ...data };
+  Object.assign(data, {
+    listen: "0.0.0.0:1080",
+    loopback: false,
+    local_ips: ["192.0.2.10", "198.51.100.10"],
+    automatic_endpoint: null,
+    endpoint: null,
+  });
+  await page.clock.fastForward(5100);
+  await visible("Set address");
+  assert.equal(
+    await page.getByRole("button", { name: "Copy endpoint" }).count(),
+    0,
+  );
+  await click("Edit client endpoint");
+  await visible("No single local address");
+  await click("Cancel");
+  Object.assign(data, original);
   for (const exit of data.exits) exit.health = exit.state = "Down";
   await page.clock.fastForward(5100);
   await visible("No healthy exits");

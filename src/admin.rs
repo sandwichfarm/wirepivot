@@ -1,5 +1,6 @@
 use crate::{
     config::{self, Policy, Settings},
+    endpoint,
     inventory::{Edit, Inventory, Saved},
     pool::{Health, now},
     protocol::equal,
@@ -31,7 +32,6 @@ pub struct Control {
     cfg: Settings,
     token: String,
     host: String,
-    endpoint: String,
     file: PathBuf,
     write: AsyncMutex<()>,
     bad: Mutex<(Instant, u32)>,
@@ -51,18 +51,13 @@ impl Control {
             current,
             token: format!("Bearer {token}"),
             host: admin.listen.to_string(),
-            endpoint: cfg.listen.to_string(),
             file: admin.state_file.clone(),
             cfg,
             write: AsyncMutex::new(()),
             bad: Mutex::new((Instant::now(), 0)),
         }))
     }
-    async fn save(&self, inventory: &Inventory, policy: Policy) -> Result<(), StatusCode> {
-        let data = Saved {
-            policy,
-            web_exits: inventory.web.clone(),
-        };
+    async fn save(&self, data: Saved) -> Result<(), StatusCode> {
         let file = self.file.clone();
         tokio::task::spawn_blocking(move || data.persist(&file))
             .await
@@ -80,15 +75,34 @@ impl Control {
             return Err(StatusCode::CONFLICT);
         }
         policy.revision = revision.checked_add(1).ok_or(StatusCode::CONFLICT)?;
-        let web_exits = edit
-            .apply(current.web.clone())
+        let mut data = current.saved(policy);
+        data.web_exits = edit
+            .apply(data.web_exits)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-        let next = Inventory::prepare(self.cfg.clone(), Some(Saved { policy, web_exits }))
+        let next = Inventory::prepare(self.cfg.clone(), Some(data))
             .await
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
         let policy = next.service.pool.lock().unwrap().policy.clone();
-        self.save(&next, policy).await?;
+        self.save(next.saved(policy)).await?;
         self.current.send_replace(next);
+        Ok(Json(json!({"ok":true})))
+    }
+    async fn set_endpoint(&self, change: EndpointChange) -> Api {
+        let _guard = self.write.lock().await;
+        let current = self.current.borrow().clone();
+        if !endpoint::valid(&change.value) {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        // A separate compare-and-set lets address edits coexist with an unsaved
+        // policy draft, even when there are no workers.
+        if *current.client_endpoint.lock().unwrap() != change.previous {
+            return Err(StatusCode::CONFLICT);
+        }
+        let policy = current.service.pool.lock().unwrap().policy.clone();
+        let mut data = current.saved(policy);
+        data.client_endpoint = change.value.clone();
+        self.save(data).await?;
+        *current.client_endpoint.lock().unwrap() = change.value;
         Ok(Json(json!({"ok":true})))
     }
     async fn update(&self, mut policy: Policy) -> Api {
@@ -110,7 +124,7 @@ impl Control {
             }
         }
         policy.revision = policy.revision.checked_add(1).ok_or(StatusCode::CONFLICT)?;
-        self.save(&current, policy.clone()).await?;
+        self.save(current.saved(policy.clone())).await?;
         service.pool.lock().unwrap().install(policy);
         for worker in &service.exits {
             worker.wake.notify_one()
@@ -154,9 +168,20 @@ async fn authorize(State(app): State<App>, req: Request<Body>, next: Next) -> Re
     r
 }
 async fn status(State(app): State<App>) -> Json<Value> {
+    let ips = tokio::task::spawn_blocking(endpoint::local_ips)
+        .await
+        .unwrap();
+    let listen = app.cfg.listen;
+    let automatic = endpoint::automatic(listen, &ips);
     // Release the routing lock before JSON encoding the sample history.
     let current = app.current.borrow().clone();
     let p = current.service.pool.lock().unwrap().clone();
+    let custom = current.client_endpoint.lock().unwrap().clone();
+    let effective = if custom.is_empty() {
+        automatic.map(|a| a.to_string())
+    } else {
+        Some(custom.clone())
+    };
     let enabled = app.cfg.admin.as_ref().unwrap().web_exits;
     let workers: Vec<_> = p
         .workers
@@ -171,9 +196,14 @@ async fn status(State(app): State<App>) -> Json<Value> {
             })
         })
         .collect();
-    Json(
-        json!({"web_exits":enabled,"wireproxy":app.cfg.wireproxy.is_some(),"endpoint":app.endpoint,"policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,"uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now(),"remaining":p.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs())}),
-    )
+    Json(json!({
+        "web_exits":enabled, "wireproxy":app.cfg.wireproxy.is_some(),
+        "endpoint":effective, "listen":listen, "loopback":listen.ip().to_canonical().is_loopback(),
+        "local_ips":ips, "automatic_endpoint":automatic, "client_endpoint":custom,
+        "policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,
+        "uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now(),
+        "remaining":p.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs())
+    }))
 }
 #[derive(Deserialize)]
 struct Change {
@@ -204,6 +234,12 @@ async fn change(State(app): State<App>, Json(data): Json<Change>) -> Api {
         }
     }
     Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndpointChange {
+    previous: String,
+    value: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,6 +310,16 @@ pub fn routes(app: App) -> Router {
             }),
         )
         .route("/api/status", get(status))
+        .route(
+            "/api/endpoint",
+            post(
+                |State(app): State<App>, Json(change): Json<EndpointChange>| async move {
+                    tokio::spawn(async move { app.set_endpoint(change).await })
+                        .await
+                        .unwrap()
+                },
+            ),
+        )
         .route("/api/change", post(change))
         .route(
             "/api/policy",

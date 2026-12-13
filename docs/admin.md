@@ -18,6 +18,14 @@ state_file = "/var/lib/wirepivot/policy.json"
 
 Open the exact configured IP and port in a browser. Use SSH local forwarding to the same loopback address and port for remote administration. The browser keeps the token in memory. Refreshing or signing out clears it.
 
+## Choose the client endpoint
+
+Open **Overview → Client endpoint → Edit**. If there is no suggested address, choose **Set address**. Enter the hostname or IP and port your clients use, such as `proxy.example.org:3128` or `[2001:db8::10]:1080`. Select **Save endpoint**. The overview now copies that address. Choose **Use automatic** and save to clear the override.
+
+The **Listen address** comes from the gateway’s `listen` setting. Automatic mode uses that address for a specific bind. For a wildcard bind, it suggests an address only when exactly one active, non-loopback, non-link-local IP matches the listener’s address family. With several candidates, choose the network your clients use. A loopback listener accepts connections only from its own host or network namespace.
+
+A container sees its own interfaces. It cannot reliably infer the host’s LAN address, forwarded port or DNS name. Saving the client endpoint updates the admin state file without changing the listener, publishing ports or restarting workers. See [Connect from another device](./docker.md#connect-from-another-device) to make the proxy reachable.
+
 ## Manage exits
 
 When the console is enabled, **Exits → Add exit** is available by default. You can start with an empty pool. The gateway refuses proxy requests until an exit passes its health checks.
@@ -44,4 +52,6 @@ A persisted policy takes precedence over startup policy and tuning. Existing ord
 
 ## Health and API
 
-GET /readyz returns 200 when at least one enabled exit is healthy, otherwise 503. It is local and does not require a token. GET /api/status, POST /api/change, POST /api/exits and POST /api/policy require a bearer token. Mutations use JSON. Do not publish this port. Activity includes the most recent 128 state transitions and administration events, without request destinations.
+GET /readyz returns 200 when at least one enabled exit is healthy, otherwise 503. It is local and does not require a token. GET /api/status, POST /api/change, POST /api/exits, POST /api/endpoint and POST /api/policy require a bearer token. Mutations use JSON. Do not publish this port. Activity includes the most recent 128 state transitions and administration events, without request destinations.
+
+`GET /api/status` returns the effective `endpoint`, the configured override `client_endpoint`, the `automatic_endpoint`, `listen`, `loopback` and `local_ips`. The automatic and effective addresses can be null when a choice is required. Send `{"previous":"","value":"proxy.example.org:3128"}` to `POST /api/endpoint` with the last observed override as `previous`. An empty `value` restores automatic selection. A concurrent change returns 409.

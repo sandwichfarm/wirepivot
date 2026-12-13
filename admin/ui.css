@@ -237,6 +237,71 @@ nav button.on {
   margin-top: 6px;
   font-size: 13px;
 }
+.title > div,
+.copy,
+.endpoint-editor .addresses > div {
+  min-width: 0;
+}
+.title > button {
+  flex-shrink: 0;
+}
+.endpoint {
+  flex-wrap: wrap;
+  row-gap: 5px;
+}
+.endpoint .protocols {
+  border-left: 1px solid var(--rule);
+  padding-left: 9px;
+}
+@media (max-width: 600px) {
+  .endpoint .protocols {
+    width: 100%;
+    border: 0;
+    padding: 0;
+  }
+}
+.endpoint code,
+.endpoint-editor code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.endpoint-editor .addresses {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--bg);
+  border-radius: 6px;
+  margin: 18px 0;
+}
+.endpoint-editor label {
+  font-weight: 600;
+}
+.endpoint-editor summary {
+  cursor: pointer;
+  color: var(--blue);
+  font-weight: 550;
+}
+.endpoint-editor details {
+  font-size: 14px;
+  margin-top: 12px;
+}
+.endpoint-editor ol {
+  padding-left: 20px;
+}
+.endpoint-editor li + li {
+  margin-top: 6px;
+}
+.endpoint-editor .flex,
+.endpoint-editor .error {
+  margin-top: 18px;
+}
+@media (max-width: 460px) {
+  .endpoint-editor .flex > .link {
+    flex-basis: 100%;
+    justify-content: start;
+  }
+}
 .copy {
   gap: 5px;
 }
@@ -1293,6 +1358,7 @@ button.toggle[aria-checked="true"]:hover:enabled {
 .exit-editor .full {
   grid-column: 1/-1;
 }
+.endpoint-editor input,
 .exit-editor input,
 .exit-editor textarea,
 .exit-editor select {
