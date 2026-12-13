@@ -1,6 +1,6 @@
 use crate::{
-    config::{self, Admin, Policy},
-    gateway::Gateway,
+    config::{self, Policy, Settings},
+    inventory::{Edit, Inventory, Saved},
     pool::{Health, now},
     protocol::equal,
 };
@@ -17,16 +17,18 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tempfile::NamedTempFile;
-use tokio::{sync::Mutex as AsyncMutex, time::Instant};
+use tokio::{
+    sync::{Mutex as AsyncMutex, watch},
+    time::Instant,
+};
 
 pub struct Control {
-    pub service: Arc<Gateway>,
+    current: watch::Sender<Arc<Inventory>>,
+    cfg: Settings,
     token: String,
     host: String,
     endpoint: String,
@@ -36,23 +38,9 @@ pub struct Control {
 }
 type App = Arc<Control>;
 type Api = std::result::Result<Json<Value>, StatusCode>;
-pub fn load(file: &Path, default: Policy) -> Result<Policy> {
-    if !file.try_exists()? {
-        return Ok(default);
-    }
-    let policy: Policy = serde_json::from_str(&config::read(file, true)?)?;
-    policy.validate(&default.order)?;
-    Ok(policy)
-}
-fn persist(file: &Path, p: &Policy) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(file.parent().unwrap())?;
-    tmp.write_all(&serde_json::to_vec_pretty(p)?)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(file)?;
-    Ok(())
-}
 impl Control {
-    pub fn create(admin: &Admin, service: Arc<Gateway>, endpoint: String) -> Result<App> {
+    pub fn create(cfg: Settings, current: watch::Sender<Arc<Inventory>>) -> Result<App> {
+        let admin = cfg.admin.as_ref().unwrap();
         let secret = config::read(&admin.token_file, true)?;
         let token = secret.trim();
         ensure!(
@@ -60,19 +48,55 @@ impl Control {
             "invalid admin token"
         );
         Ok(Arc::new(Control {
-            service,
+            current,
             token: format!("Bearer {token}"),
             host: admin.listen.to_string(),
-            endpoint,
+            endpoint: cfg.listen.to_string(),
             file: admin.state_file.clone(),
+            cfg,
             write: AsyncMutex::new(()),
             bad: Mutex::new((Instant::now(), 0)),
         }))
     }
+    async fn save(&self, inventory: &Inventory, policy: Policy) -> Result<(), StatusCode> {
+        let data = Saved {
+            policy,
+            web_exits: inventory.web.clone(),
+        };
+        let file = self.file.clone();
+        tokio::task::spawn_blocking(move || data.persist(&file))
+            .await
+            .unwrap()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
+    async fn edit(&self, revision: u64, edit: Edit) -> Api {
+        let _guard = self.write.lock().await;
+        if !self.cfg.admin.as_ref().unwrap().web_exits {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let current = self.current.borrow().clone();
+        let mut policy = current.service.pool.lock().unwrap().policy.clone();
+        if policy.revision != revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        policy.revision = revision.checked_add(1).ok_or(StatusCode::CONFLICT)?;
+        let web_exits = edit
+            .apply(current.web.clone())
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let next = Inventory::prepare(self.cfg.clone(), Some(Saved { policy, web_exits }))
+            .await
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let policy = next.service.pool.lock().unwrap().policy.clone();
+        self.save(&next, policy).await?;
+        self.current.send_replace(next);
+        Ok(Json(json!({"ok":true})))
+    }
     async fn update(&self, mut policy: Policy) -> Api {
         let _guard = self.write.lock().await;
+        let current = self.current.borrow().clone();
+        let service = &current.service;
         {
-            let p = self.service.pool.lock().unwrap();
+            let p = service.pool.lock().unwrap();
             if policy.revision != p.policy.revision {
                 return Err(StatusCode::CONFLICT);
             }
@@ -86,13 +110,9 @@ impl Control {
             }
         }
         policy.revision = policy.revision.checked_add(1).ok_or(StatusCode::CONFLICT)?;
-        let (file, data) = (self.file.clone(), policy.clone());
-        tokio::task::spawn_blocking(move || persist(&file, &data))
-            .await
-            .unwrap()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        self.service.pool.lock().unwrap().install(policy);
-        for worker in &self.service.exits {
+        self.save(&current, policy.clone()).await?;
+        service.pool.lock().unwrap().install(policy);
+        for worker in &service.exits {
             worker.wake.notify_one()
         }
         Ok(Json(json!({"ok":true})))
@@ -135,15 +155,24 @@ async fn authorize(State(app): State<App>, req: Request<Body>, next: Next) -> Re
 }
 async fn status(State(app): State<App>) -> Json<Value> {
     // Release the routing lock before JSON encoding the sample history.
-    let p = app.service.pool.lock().unwrap().clone();
+    let current = app.current.borrow().clone();
+    let p = current.service.pool.lock().unwrap().clone();
+    let enabled = app.cfg.admin.as_ref().unwrap().web_exits;
     let workers: Vec<_> = p
         .workers
         .iter()
         .enumerate()
-        .map(|(i, w)| json!({"worker":w,"state":p.state(i),"health":p.health(i)}))
+        .map(|(i, w)| {
+            let socks = current
+                .web
+                .iter()
+                .find(|e| enabled && e.id == w.id)
+                .map(|e| &e.socks);
+            json!({"worker":w,"state":p.state(i),"health":p.health(i),"web_socks":socks})
+        })
         .collect();
     Json(
-        json!({"endpoint":app.endpoint,"policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,"uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now(),"remaining":p.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs())}),
+        json!({"web_exits":enabled,"wireproxy":app.cfg.wireproxy.is_some(),"endpoint":app.endpoint,"policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,"uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now(),"remaining":p.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs())}),
     )
 }
 #[derive(Deserialize)]
@@ -153,9 +182,11 @@ struct Change {
 }
 async fn change(State(app): State<App>, Json(data): Json<Change>) -> Api {
     let _guard = app.write.lock().await;
-    let mut p = app.service.pool.lock().unwrap();
+    let current = app.current.borrow().clone();
+    let service = &current.service;
+    let mut p = service.pool.lock().unwrap();
     if data.action == "probe" && data.id.is_none() {
-        for b in &app.service.exits {
+        for b in &service.exits {
             b.wake.notify_one()
         }
     } else {
@@ -165,7 +196,7 @@ async fn change(State(app): State<App>, Json(data): Json<Change>) -> Api {
             .position(|w| Some(&w.id) == data.id.as_ref())
             .ok_or(StatusCode::NOT_FOUND)?;
         match data.action.as_str() {
-            "probe" => app.service.exits[i].wake.notify_one(),
+            "probe" => service.exits[i].wake.notify_one(),
             "drain" | "resume" => p
                 .drain(i, data.action == "drain")
                 .map_err(|_| StatusCode::CONFLICT)?,
@@ -173,6 +204,23 @@ async fn change(State(app): State<App>, Json(data): Json<Change>) -> Api {
         }
     }
     Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExitRequest {
+    revision: u64,
+    change: Edit,
+}
+
+async fn edit_exit(
+    State(app): State<App>,
+    body: Result<Json<ExitRequest>, axum::extract::rejection::JsonRejection>,
+) -> Api {
+    // Parser diagnostics may include profile material. Never forward them.
+    let Json(data) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    tokio::spawn(async move { app.edit(data.revision, data.change).await })
+        .await
+        .unwrap()
 }
 pub fn routes(app: App) -> Router {
     Router::new()
@@ -210,7 +258,15 @@ pub fn routes(app: App) -> Router {
         .route(
             "/readyz",
             get(|State(app): State<App>| async move {
-                if app.service.pool.lock().unwrap().available() {
+                if app
+                    .current
+                    .borrow()
+                    .service
+                    .pool
+                    .lock()
+                    .unwrap()
+                    .available()
+                {
                     StatusCode::OK
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -229,6 +285,10 @@ pub fn routes(app: App) -> Router {
             }),
         )
         .layer(DefaultBodyLimit::max(16384))
+        .route(
+            "/api/exits",
+            post(edit_exit).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .layer(from_fn_with_state(app.clone(), authorize))
         .with_state(app)
 }

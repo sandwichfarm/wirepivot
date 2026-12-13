@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub listen: SocketAddr,
@@ -28,6 +28,7 @@ pub struct Settings {
     pub wireproxy: Option<PathBuf>,
     pub probe_urls: Vec<String>,
     pub probe_ca: Option<PathBuf>,
+    #[serde(default)]
     pub exits: Vec<Exit>,
     #[serde(default)]
     pub policy: Mode,
@@ -35,14 +36,19 @@ pub struct Settings {
     pub tuning: Tuning,
     pub admin: Option<Admin>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Admin {
     pub listen: SocketAddr,
     pub token_file: PathBuf,
     pub state_file: PathBuf,
+    #[serde(default = "enabled")]
+    pub web_exits: bool,
 }
-#[derive(Deserialize)]
+fn enabled() -> bool {
+    true
+}
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Exit {
     pub id: String,
@@ -112,7 +118,7 @@ impl Policy {
         );
         ensure!(
             self.disabled.iter().all(|i| ids.contains(i))
-                && ids.iter().any(|i| !self.disabled.contains(i)),
+                && (ids.is_empty() || ids.iter().any(|i| !self.disabled.contains(i))),
             "invalid disabled exits"
         );
         ensure!(
@@ -139,6 +145,9 @@ impl Policy {
     }
 }
 pub fn read(path: &Path, private: bool) -> Result<String> {
+    read_limit(path, private, 65536)
+}
+pub(crate) fn read_limit(path: &Path, private: bool, limit: usize) -> Result<String> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -149,8 +158,8 @@ pub fn read(path: &Path, private: bool) -> Result<String> {
         "expected a regular file, secrets must be owner-only"
     );
     let mut s = String::new();
-    f.take(65537).read_to_string(&mut s)?;
-    ensure!(s.len() <= 65536, "file too large");
+    f.take(limit as u64 + 1).read_to_string(&mut s)?;
+    ensure!(s.len() <= limit, "file too large");
     Ok(s)
 }
 pub fn auth(path: &Path) -> Result<String> {
@@ -253,8 +262,10 @@ impl Settings {
             "invalid shutdown grace period"
         );
         ensure!(
-            (1..=128).contains(&self.exits.len()) && self.listen.port() != 0,
-            "expected 1–128 exits and a listener"
+            self.exits.len() <= 128
+                && self.listen.port() != 0
+                && (!self.exits.is_empty() || self.admin.as_ref().is_some_and(|a| a.web_exits)),
+            "expected a listener and up to 128 exits, at least one unless admin exit editing is enabled"
         );
         ensure!(
             self.client_auth.is_some() || self.listen.ip().is_loopback() && self.allow_anonymous,

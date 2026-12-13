@@ -26,7 +26,7 @@ A failed exit stops receiving new streams once detected. Established TCP streams
 
 ## Operate safely
 
-Bind locally by default. Require authentication, approved CIDRs and a protected network for remote clients. Proxy credentials are plaintext on the first hop. Apply destination policy at VPN egress, especially for remote DNS. The optional [admin console](docs/admin.md) has a separate loopback listener and in-memory browser token. Review the [security notes](docs/security.md) before deployment.
+Bind locally by default. Require authentication, approved CIDRs and a protected network for remote clients. Proxy credentials are plaintext on the first hop. Apply destination policy at VPN egress, especially for remote DNS. The optional [admin console](docs/admin.md) has a separate loopback listener and in-memory browser token. With the console enabled, you can [add exits in the browser](docs/admin.md#manage-exits) or set `WIREPIVOT_WEB_EXITS=false` to require startup exits. Review the [security notes](docs/security.md) before deployment.
 
 ## Development
 

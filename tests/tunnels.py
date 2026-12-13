@@ -495,6 +495,87 @@ wg_config="{client}"
         "SOCKS5, CONNECT, concurrent streams, drain, policy persistence, outage passed"
     )
 
+    # Bootstrap without exits. Use the same disposable keys after the first
+    # gateway has stopped, never alongside another instance of that identity.
+    state.unlink()
+    bootstrap = config.split("[[exits]]")[0]
+    cfg.write_text(bootstrap)
+    service = launch(BIN, "serve", str(cfg))
+    ready(0)
+    check_admin("/readyz", 503)
+    assert request()["web_exits"] and request()["exits"] == []
+
+    def edit(action, status=200, revision=None, token=TOKEN, **fields):
+        body = {"revision": revision or request()["policy"]["revision"],
+                "change": {"action": action, **fields}}
+        return request("exits", body, status, token)
+
+    remote = dict(id="external", city="Oslo", country="no", managed=False,
+                  socks=f"{HOST}:{port()}", secret="client:example-only-credential")
+    edit("add", 401, token="wrong", exit=remote)
+    edit("add", 409, revision=88, exit=remote)
+    edit("add", 400, exit=dict(remote, auth_file="/some/file"))
+    edit("add", 422, exit=dict(remote, secret="bad"))
+    state.mkdir()
+    edit("add", 500, exit=remote)
+    state.rmdir()
+    assert request()["exits"] == []
+    edit("add", exit=remote)
+    edit("add", 422, exit=remote)
+    assert state.stat().st_mode & 0o077 == 0
+    assert remote["secret"] not in json.dumps(request())
+    edit("edit", 422, exit=dict(remote, socks=f"{HOST}:{port()}", secret=""))
+    edit("edit", exit=dict(remote, city="Bergen", secret=""))
+    assert request()["exits"][0]["worker"]["city"] == "Bergen"
+    edit("edit", exit=dict(remote, secret="other:example-other-credential"))
+    edit("edit", 422, exit=dict(remote, id="absent"))
+    managed = dict(id="tunnel", city="Paris", country="fr", managed=True,
+                   socks=f"{HOST}:{port()}", secret=(tmp / "a.conf").read_text())
+    edit("add", 422, exit=dict(managed, secret="invalid profile"))
+    launch(WP, "-s", "-c", str(tmp / "a-peer.conf"))
+    edit("add", exit=managed)
+    ready(1)
+    assert once() == b"a"
+    request("policy", dict(request()["policy"], disabled=["external"]))
+    assert "PrivateKey" not in json.dumps(request())
+    assert request()["policy"]["order"] == ["external", "tunnel"]
+    edit("edit", 422, exit=dict(managed, managed=False))
+    stop(service)
+    startup = bootstrap + f'[[exits]]\nid="fixed"\nsocks="{HOST}:{port()}"\n'
+    cfg.write_text(startup)
+    service = launch(BIN, "serve", str(cfg))
+    until(lambda: len(request()["exits"]) == 3)
+    assert request()["policy"]["disabled"] == ["external"]
+    assert request()["exits"][0]["web_socks"] is None
+    edit("remove", 422, id="fixed")
+    edit("add", 422, exit=dict(remote, id="fixed", socks=f"{HOST}:{port()}"))
+    stop(service)
+    cfg.write_text(bootstrap + 'web_exits=false\n')
+    assert sp.run([BIN, "check", cfg], capture_output=True).returncode == 1
+    env = dict(os.environ, WIREPIVOT_WEB_EXITS="true")
+    sp.run([BIN, "check", cfg], env=env, check=True)
+    env.update(WIREPIVOT_WEB_EXITS="false", WIREPIVOT_EXITS="[]")
+    for value in ("[]", "not-json", '[{"id":"invalid"}]'):
+        result = sp.run([BIN, "check", cfg], env=dict(env, WIREPIVOT_EXITS=value), capture_output=True)
+        assert result.returncode == 1 and value.encode() not in result.stderr
+    env["WIREPIVOT_EXITS"] = json.dumps([{"id":"fixed", "socks":f"{HOST}:{port()}"}])
+    cfg.write_text(bootstrap)
+    service = sp.Popen([BIN, "serve", cfg], env=env)
+    stack.callback(stop, service)
+    until(lambda: not request()["web_exits"])
+    assert request()["policy"]["order"] == ["fixed"]
+    edit("remove", 403, id="external")
+    stop(service)
+    cfg.write_text(bootstrap)
+    service = launch(BIN, "serve", str(cfg))
+    until(lambda: len(request()["exits"]) == 2)
+    for name in ("external", "tunnel"):
+        edit("remove", id=name)
+    assert request()["exits"] == []
+    check_admin("/readyz", 503)
+    stop(service)
+    print("Web exit bootstrap, validation, mixed sources, persistence and opt-out passed")
+
 
 if __name__ == "__main__":
     os.umask(0o077)

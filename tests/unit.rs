@@ -538,7 +538,7 @@ fn no_healthy_exit_in_each_mode() {
 #[test]
 fn invalid_local_files_and_routes() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
-    use wirepivot::{admin, worker};
+    use wirepivot::{inventory::Saved, worker};
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("missing");
     assert!(Settings::load(&f).is_err());
@@ -558,12 +558,12 @@ fn invalid_local_files_and_routes() {
     assert!(auth(file.path()).is_err());
     let mut cfg = Settings::load(Path::new("examples/external.toml")).unwrap();
     let policy = cfg.validate().unwrap();
-    assert!(admin::load(file.path(), policy.clone()).is_err());
-    assert!(admin::load(&file.path().join("bad"), policy.clone()).is_err());
+    assert!(Saved::load(file.path()).is_err());
+    assert!(Saved::load(&file.path().join("bad")).is_err());
     let mut invalid = policy.clone();
     invalid.revision = 0;
     std::fs::write(file.path(), serde_json::to_string(&invalid).unwrap()).unwrap();
-    assert!(admin::load(file.path(), policy).is_err());
+    assert!(Saved::load(file.path()).is_err());
     cfg.probe_ca = Some(f.clone());
     assert!(worker::connector(&cfg).is_err());
     cfg.probe_ca = Some(file.path().to_owned());

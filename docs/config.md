@@ -20,7 +20,15 @@ Use TOML. Unknown fields fail validation. Bootstrap changes require restarting t
 
 ## Exits
 
-Add one to 128 **[[exits]]** tables. Each needs a unique **id** of up to 48 ASCII letters, numbers, underscores or hyphens and a unique **socks** address with port. The optional **city** and **country** labels are for display. Worker addresses can use service names in external mode.
+Define startup exits using **[[exits]]** tables or the `WIREPIVOT_EXITS` environment variable. The environment value is a JSON array with the same fields, appended after the TOML entries. Use paths to private files for secrets.
+
+```sh
+export WIREPIVOT_EXITS='[{"id":"local","socks":"127.0.0.1:12001","auth_file":"/etc/wirepivot/local.auth"}]'
+```
+
+With the [admin console](./admin.md#manage-exits) enabled, `[admin].web_exits` defaults to true. The optional `WIREPIVOT_WEB_EXITS` override accepts `true` or `false`. It never enables the console itself. At least one startup exit is required when the console or web editing is disabled.
+
+The combined pool supports up to 128 exits. Each needs a unique **id** of up to 48 ASCII letters, numbers, underscores or hyphens and a unique **socks** address with port. The optional **city** and **country** labels are for display. Worker addresses can use service names in external mode.
 
 A managed worker requires **wg_config** and a loopback SOCKS address. Wirepivot generates independent credentials in an owner-only temporary wrapper for each worker. An external worker uses **auth_file** for credentials. This is mandatory for external addresses outside loopback. Passwords must contain 12–255 printable ASCII characters without spaces. Proxy and admin secrets are separate.
 
