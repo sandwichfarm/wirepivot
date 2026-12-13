@@ -74,7 +74,7 @@ async fn policies_and_expiration() {
     assert_eq!(next(&p), n);
     let p = pool(Mode::Failover);
     assert_eq!(next(&p), 0);
-    p.lock().unwrap().observe(0, 0, None, "stopped");
+    p.lock().unwrap().fail(0, 0, "stopped");
     assert_eq!(next(&p), 1);
     p.lock().unwrap().observe(0, 0, Some(7), "stale");
     assert_eq!(p.lock().unwrap().state(0), Health::Down);
@@ -269,20 +269,15 @@ async fn retry_only_transport_failures() {
         .unwrap();
     let config:Settings=toml::from_str(&format!("listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{unused}'\n[[exits]]\nid='b'\nsocks='{}'",socks.local_addr().unwrap())).unwrap();
     let p = pool(Mode::RoundRobin);
-    p.lock().unwrap().policy.disabled.push("c".into());
-    let svc = Arc::new(Gateway {
-        pool: p.clone(),
-        access: Access {
-            auth: None,
-            private: vec![],
-            domains: false,
-        },
-        exits: vec![
-            Arc::new(Backend::prepare(&config, 0).await.unwrap()),
-            Arc::new(Backend::prepare(&config, 1).await.unwrap()),
-        ],
-        traffic: 0.into(),
-    });
+    let a = Arc::new(Backend::prepare(&config, 0).await.unwrap());
+    let b = Arc::new(Backend::prepare(&config, 1).await.unwrap());
+    {
+        let mut p = p.lock().unwrap();
+        p.policy.disabled.push("c".into());
+        p.workers[0].backend = Some(a);
+        p.workers[1].backend = Some(b);
+    }
+    let svc = Arc::new(Gateway::new(p.clone(), open()));
     let fake = tokio::spawn(async move {
         let (mut socket, _) = socks.accept().await.unwrap();
         let mut greeting = [0; 3];
@@ -311,10 +306,22 @@ async fn retry_only_transport_failures() {
         assert!(r.starts_with(&format!("HTTP/1.1 {expected}")));
     }
     fake.await.unwrap();
-    let p = p.lock().unwrap();
+    let mut p = p.lock().unwrap();
+    // One transport failure is tolerated. The next one removes the exit.
+    assert_eq!((p.state(0), p.workers[0].failures), (Health::Ready, 1));
+    let generation = p.workers[0].generation;
+    p.observe(0, generation, None, "upstream transport failed");
     assert_eq!(p.state(0), Health::Down);
     assert_eq!(p.state(1), Health::Ready);
     assert_eq!(p.active, 0);
+    assert_eq!(p.workers.iter().map(|w| w.count).sum::<u64>(), 0);
+}
+fn open() -> Access {
+    Access {
+        auth: None,
+        private: vec![],
+        domains: false,
+    }
 }
 #[tokio::test(start_paused = true)]
 async fn renewal() {
@@ -353,10 +360,13 @@ async fn missing_worker_and_slow_proxy() {
         std::os::unix::fs::symlink("/bin/true", &bin).unwrap();
     }
     let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let settings:Settings=toml::from_str(&format!("listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nwireproxy='{}'\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{}'\nwg_config='/tmp/mock.conf'",bin.display(),slow.local_addr().unwrap())).unwrap();
+    let profile = dir.path().join("mock.conf");
+    std::fs::write(&profile, "fixture").unwrap();
+    let settings:Settings=toml::from_str(&format!("listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nwireproxy='{}'\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{}'\nwg_config='{}'",bin.display(),slow.local_addr().unwrap(),profile.display())).unwrap();
     let worker = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
     let p = pool(Mode::Random);
-    let supervisor = tokio::spawn(worker.clone().supervise(p.clone(), 0));
+    p.lock().unwrap().workers[0].backend = Some(worker.clone());
+    let supervisor = tokio::spawn(worker.clone().supervise(p.clone()));
     tokio::time::timeout(Duration::from_secs(2), async {
         while p.lock().unwrap().state(0) != Health::Down {
             tokio::task::yield_now().await
@@ -378,17 +388,9 @@ async fn missing_worker_and_slow_proxy() {
         let mut p = p.lock().unwrap();
         p.policy.disabled = vec!["b".into(), "c".into()];
         p.policy.tuning.budget = 1;
+        p.workers[0].backend = Some(worker);
     }
-    let g = Gateway {
-        pool: p,
-        exits: vec![worker],
-        access: Access {
-            auth: None,
-            private: vec![],
-            domains: false,
-        },
-        traffic: 0.into(),
-    };
+    let g = Gateway::new(p, open());
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut c = TcpStream::connect(server.local_addr().unwrap())
         .await
@@ -408,16 +410,9 @@ async fn relay_preserves_early_payload_and_half_close() {
     let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let settings:Settings=toml::from_str(&format!("listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{}'",slow.local_addr().unwrap())).unwrap();
     let worker = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
-    let g = Gateway {
-        pool: pool(Mode::RoundRobin),
-        exits: vec![worker],
-        access: Access {
-            auth: None,
-            private: vec![],
-            domains: false,
-        },
-        traffic: 0.into(),
-    };
+    let p = pool(Mode::RoundRobin);
+    p.lock().unwrap().workers[0].backend = Some(worker);
+    let g = Gateway::new(p, open());
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut c = TcpStream::connect(server.local_addr().unwrap())
         .await
@@ -530,6 +525,10 @@ fn no_healthy_exit_in_each_mode() {
         Mode::Failover,
     ] {
         let p = pool(mode);
+        for i in 0..3 {
+            p.lock().unwrap().observe(i, 0, None, "unavailable");
+        }
+        assert!(Lease::acquire(&p, None).is_some());
         for i in 0..3 {
             p.lock().unwrap().observe(i, 0, None, "unavailable");
         }
@@ -681,4 +680,196 @@ fn client_endpoints() {
     ] {
         assert!(!valid(s), "{s}");
     }
+}
+
+#[tokio::test]
+async fn retired_exits_drain_then_cut_sessions() {
+    use tokio::net::{TcpListener, TcpStream};
+    use wirepivot::{
+        gateway::Gateway,
+        worker::{Backend, Runtime, connector},
+    };
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings: Settings = toml::from_str(&format!(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{}'",
+        upstream.local_addr().unwrap()
+    ))
+    .unwrap();
+    let worker = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    assert_eq!(worker.key, Backend::key(&settings, 0).unwrap());
+    let p = pool(Mode::Failover);
+    p.lock().unwrap().workers[0].backend = Some(worker.clone());
+    let g = Arc::new(Gateway::new(p.clone(), open()));
+    let runtime = Arc::new(Runtime {
+        urls: vec![],
+        tls: connector(&settings).unwrap(),
+        drain: Duration::from_millis(200),
+    });
+    // A predecessor that has already stopped does not hold back its successor.
+    let earlier = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    earlier.retire();
+    tokio::spawn(
+        earlier
+            .clone()
+            .run(p.clone(), vec![], runtime.clone(), g.failed.clone()),
+    );
+    earlier.stopped().await;
+    assert!(earlier.is_stopped() && !worker.is_stopped());
+    let life = tokio::spawn(worker.clone().run(
+        p.clone(),
+        vec![earlier.clone()],
+        runtime.clone(),
+        g.failed.clone(),
+    ));
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = TcpStream::connect(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let socket = server.accept().await.unwrap().0;
+    let session = tokio::spawn({
+        let g = g.clone();
+        async move { g.serve(socket).await }
+    });
+    c.write_all(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut peer = upstream.accept().await.unwrap().0;
+    handshake(&mut peer, None).await.unwrap();
+    reply(&mut peer, false, 0).await.unwrap();
+    let mut head = [0; 39];
+    c.read_exact(&mut head).await.unwrap();
+    // The session outlives retirement until the drain window closes.
+    let started = tokio::time::Instant::now();
+    worker.retire();
+    let mut rest = Vec::new();
+    c.read_to_end(&mut rest).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    session.await.unwrap().unwrap();
+    life.await.unwrap();
+    worker.stopped().await;
+    assert_eq!(p.lock().unwrap().workers[0].count, 0);
+    // Removing the exit from the pool leaves the old lease's count alone.
+    let lease = Lease::acquire(&p, None).unwrap();
+    p.lock().unwrap().workers[0].backend = None;
+    drop(lease);
+    assert_eq!(p.lock().unwrap().active, 0);
+}
+
+#[tokio::test]
+async fn stopped_health_checks_end_the_service() {
+    use wirepivot::{
+        gateway::Gateway,
+        worker::{Backend, Runtime, connector},
+    };
+    let settings: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='127.0.0.1:9'",
+    )
+    .unwrap();
+    let worker = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let p = pool(Mode::Failover);
+    // A poisoned pool makes the health task panic.
+    let poison = p.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = poison.lock().unwrap();
+        panic!("fixture")
+    })
+    .join();
+    let g = Gateway::new(p.clone(), open());
+    let runtime = Arc::new(Runtime {
+        urls: vec![],
+        tls: connector(&settings).unwrap(),
+        drain: Duration::ZERO,
+    });
+    let failed = g.failed.clone();
+    tokio::spawn(worker.clone().run(p, vec![], runtime, g.failed.clone()));
+    tokio::time::timeout(Duration::from_secs(5), failed.notified())
+        .await
+        .unwrap();
+    worker.retire();
+    worker.stopped().await;
+}
+
+#[test]
+fn reconfigure_keeps_surviving_choice() {
+    let p = pool(Mode::RandomTime);
+    let first = next(&p);
+    let mut p = p.lock().unwrap();
+    let settings: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='127.0.0.1:9'",
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for w in p.workers.iter_mut() {
+        w.backend = Some(Arc::new(
+            rt.block_on(wirepivot::worker::Backend::prepare(&settings, 0))
+                .unwrap(),
+        ));
+    }
+    let mut workers = p.workers.clone();
+    workers.reverse();
+    let mut policy = p.policy.clone();
+    policy.order.reverse();
+    policy.revision += 1;
+    p.reconfigure(workers.clone(), policy.clone());
+    assert_eq!(p.workers[p.last.unwrap()].id, ["a", "b", "c"][first]);
+    assert!(p.until.is_some());
+    // A removed choice is forgotten.
+    let keep: Vec<_> = workers
+        .into_iter()
+        .filter(|w| w.id != ["a", "b", "c"][first])
+        .collect();
+    policy.order.retain(|id| keep.iter().any(|w| &w.id == id));
+    policy.disabled.clear();
+    p.reconfigure(keep, policy);
+    assert!(p.last.is_none() && p.until.is_none());
+    // Workers that stop are removed without waiting for the failure limit.
+    let generation = p.workers[0].generation;
+    p.fail(0, generation, "worker stopped");
+    assert_eq!(p.state(0), Health::Down);
+}
+
+#[tokio::test]
+async fn replacements_wait_for_draining_workers() {
+    use wirepivot::worker::{Backend, Runtime, connector};
+    let settings: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='127.0.0.1:9'",
+    )
+    .unwrap();
+    let old = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let new = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let p = pool(Mode::Failover);
+    p.lock().unwrap().workers[1].backend = Some(new.clone());
+    let runtime = Arc::new(Runtime {
+        urls: vec![],
+        tls: connector(&settings).unwrap(),
+        drain: Duration::from_secs(5),
+    });
+    let failed = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(
+        old.clone()
+            .run(p.clone(), vec![], runtime.clone(), failed.clone()),
+    );
+    // The old worker still carries a stream when it is retired.
+    old.enter();
+    old.retire();
+    tokio::spawn(
+        new.clone()
+            .run(p.clone(), vec![old.clone()], runtime, failed),
+    );
+    let checks = || p.lock().unwrap().workers[1].history.len();
+    let before = checks();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(checks(), before);
+    assert!(!old.is_stopped());
+    old.leave();
+    old.stopped().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while checks() == before {
+            tokio::time::sleep(Duration::from_millis(20)).await
+        }
+    })
+    .await
+    .unwrap();
+    new.retire();
+    new.stopped().await;
 }

@@ -13,6 +13,7 @@ max = 45
 interval = 5
 timeout = 2
 passes = 2
+failures = 2
 hold = 10
 total = 4096
 limit = 1024

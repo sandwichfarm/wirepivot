@@ -8,9 +8,10 @@ use axum::http::Uri;
 use std::{io::Write, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tempfile::NamedTempFile;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
     process::Command,
-    sync::Notify,
+    sync::{Notify, watch},
     task::JoinSet,
     time::{Instant, sleep, timeout},
 };
@@ -22,20 +23,56 @@ use tokio_rustls::{
     },
 };
 
+// A backend moves through these phases once. Sessions end at CUT, and new
+// managed workers start only after every draining managed worker is STOPPED.
+const RETIRING: u8 = 1;
+const CUT: u8 = 2;
+const STOPPED: u8 = 3;
+
 pub struct Backend {
+    pub id: String,
     pub endpoint: String,
     pub auth: Option<String>,
     pub wake: Notify,
+    // Everything that requires a new worker process when it changes.
+    pub key: Vec<u8>,
     managed: Option<(PathBuf, NamedTempFile)>,
+    secret: Option<NamedTempFile>,
+    phase: watch::Sender<u8>,
+    sessions: watch::Sender<u64>,
+}
+pub struct Runtime {
+    pub urls: Vec<Uri>,
+    pub tls: TlsConnector,
+    pub drain: Duration,
 }
 impl Backend {
+    pub fn key(cfg: &Settings, i: usize) -> Result<Vec<u8>> {
+        let exit = &cfg.exits[i];
+        let mut key = format!("{}\0{}\0", exit.id, exit.socks).into_bytes();
+        for (tag, path) in [(b'w', &exit.wg_config), (b'a', &exit.auth_file)] {
+            key.push(tag);
+            key.extend(
+                path.as_deref()
+                    .map(std::fs::read)
+                    .transpose()?
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(key)
+    }
     pub async fn prepare(cfg: &Settings, i: usize) -> Result<Self> {
         let exit = &cfg.exits[i];
         let mut worker = Self {
+            id: exit.id.clone(),
             endpoint: exit.socks.clone(),
             auth: exit.auth_file.as_deref().map(config::auth).transpose()?,
             wake: Notify::new(),
+            key: Self::key(cfg, i)?,
             managed: None,
+            secret: None,
+            phase: watch::Sender::new(0),
+            sessions: watch::Sender::new(0),
         };
         if let Some(path) = &exit.wg_config {
             let secret = format!("{:032x}", rand::random::<u128>());
@@ -50,14 +87,84 @@ impl Backend {
             worker.auth = Some(format!("wirepivot:{secret}"));
             worker.managed = Some((cfg.wireproxy.clone().unwrap(), wrapper));
             ensure!(
-                timeout(Duration::from_secs(10), worker.command().arg("-n").status())
-                    .await??
-                    .success(),
+                timeout(
+                    Duration::from_secs(10),
+                    worker
+                        .command()
+                        .arg("-n")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                )
+                .await??
+                .success(),
                 "wireproxy rejected exit {}",
                 exit.id
             );
         }
         Ok(worker)
+    }
+    // Keep a private profile on disk for as long as this worker may restart.
+    pub fn keep(&mut self, file: Option<NamedTempFile>) {
+        self.secret = file;
+    }
+    pub fn managed(&self) -> bool {
+        self.managed.is_some()
+    }
+    pub fn enter(&self) {
+        self.sessions.send_modify(|n| *n += 1)
+    }
+    pub fn leave(&self) {
+        self.sessions.send_modify(|n| *n -= 1)
+    }
+    async fn until(&self, phase: u8) {
+        let _ = self.phase.subscribe().wait_for(|p| *p >= phase).await;
+    }
+    // Resolves when the backend's sessions must close.
+    pub fn cut(self: &Arc<Self>) -> impl Future<Output = ()> + use<> {
+        let me = self.clone();
+        async move { me.until(CUT).await }
+    }
+    pub fn retire(&self) {
+        self.phase.send_modify(|p| *p = (*p).max(RETIRING))
+    }
+    pub fn is_stopped(&self) -> bool {
+        *self.phase.borrow() == STOPPED
+    }
+    pub async fn stopped(&self) {
+        self.until(STOPPED).await
+    }
+    // Run this backend's worker and health checks until it is retired, then drain
+    // its sessions and stop. `after` lists draining workers that may share its
+    // WireGuard identity or port.
+    pub async fn run(
+        self: Arc<Self>,
+        pool: Shared,
+        after: Vec<Arc<Backend>>,
+        runtime: Arc<Runtime>,
+        failed: Arc<Notify>,
+    ) {
+        for previous in after {
+            previous.stopped().await
+        }
+        let mut tasks = JoinSet::new();
+        if *self.phase.borrow() < RETIRING {
+            if self.managed() {
+                tasks.spawn(self.clone().supervise(pool.clone()));
+            }
+            let (urls, tls) = (runtime.urls.clone(), runtime.tls.clone());
+            tasks.spawn(self.clone().monitor(pool, urls, tls));
+        }
+        tokio::select! {
+            _ = self.until(RETIRING) => (),
+            Some(_) = tasks.join_next() => failed.notify_one(),
+        }
+        self.until(RETIRING).await;
+        let mut sessions = self.sessions.subscribe();
+        let _ = timeout(runtime.drain, sessions.wait_for(|n| *n == 0)).await;
+        self.phase.send_replace(CUT);
+        tasks.shutdown().await;
+        self.phase.send_replace(STOPPED);
     }
     fn command(&self) -> Command {
         let (bin, file) = self.managed.as_ref().unwrap();
@@ -66,23 +173,38 @@ impl Backend {
             .arg("-c")
             .arg(file.path())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         cmd
     }
-    pub async fn supervise(self: Arc<Self>, pool: Shared, i: usize) {
+    async fn listening(&self) {
+        while TcpStream::connect(&self.endpoint).await.is_err() {
+            sleep(Duration::from_millis(100)).await
+        }
+    }
+    pub async fn supervise(self: Arc<Self>, pool: Shared) {
         let mut delay = 1;
         loop {
             let start = Instant::now();
             if let Ok(mut child) = self.command().spawn() {
-                self.wake.notify_one();
-                let _ = child.wait().await;
+                tokio::spawn(log(self.id.clone(), child.stdout.take().unwrap()));
+                tokio::spawn(log(self.id.clone(), child.stderr.take().unwrap()));
+                // Probe only once the worker accepts SOCKS connections.
+                tokio::select! {
+                    _ = child.wait() => (),
+                    _ = timeout(Duration::from_secs(10), self.listening()) => {
+                        self.wake.notify_one();
+                        let _ = child.wait().await;
+                    }
+                }
             }
             {
                 let mut p = pool.lock().unwrap();
-                let generation = p.workers[i].generation;
-                p.observe(i, generation, None, "worker stopped");
+                if let Some(i) = p.find(&self) {
+                    let generation = p.workers[i].generation;
+                    p.fail(i, generation, "worker stopped");
+                }
             }
             delay = restart_delay(delay, start.elapsed());
             sleep(jitter(delay)).await;
@@ -117,17 +239,16 @@ impl Backend {
         );
         Ok(())
     }
-    pub async fn monitor(
-        self: Arc<Self>,
-        pool: Shared,
-        i: usize,
-        urls: Vec<Uri>,
-        tls: TlsConnector,
-    ) {
+    pub async fn monitor(self: Arc<Self>, pool: Shared, urls: Vec<Uri>, tls: TlsConnector) {
+        // A managed worker reports when its SOCKS port is open.
+        if self.managed() {
+            self.wake.notified().await
+        }
         loop {
             let (generation, t) = {
                 let p = pool.lock().unwrap();
-                (p.workers[i].generation, p.policy.tuning.clone())
+                let generation = p.find(&self).map_or(0, |i| p.workers[i].generation);
+                (generation, p.policy.tuning.clone())
             };
             let mut pending = JoinSet::new();
             let start = Instant::now();
@@ -148,17 +269,20 @@ impl Backend {
             drop(pending);
             let failures = {
                 let mut p = pool.lock().unwrap();
-                p.observe(
-                    i,
-                    generation,
-                    success.then(|| start.elapsed().as_millis() as u64),
-                    if success {
-                        "HTTPS probe passed"
-                    } else {
-                        "HTTPS probe failed"
-                    },
-                );
-                p.workers[i].failures
+                let found = p.find(&self);
+                found.map_or(0, |i| {
+                    p.observe(
+                        i,
+                        generation,
+                        success.then(|| start.elapsed().as_millis() as u64),
+                        if success {
+                            "HTTPS probe passed"
+                        } else {
+                            "HTTPS probe failed"
+                        },
+                    );
+                    p.workers[i].failures
+                })
             };
             let delay = if failures == 0 {
                 t.interval
@@ -167,6 +291,29 @@ impl Backend {
             };
             tokio::select! {_=sleep(jitter(delay))=>(),_=self.wake.notified()=>()}
         }
+    }
+}
+// Forward worker output with a per-minute budget, skipping routine WireGuard
+// startup, configuration and keepalive lines so handshakes and errors remain.
+pub fn notable(line: &str) -> bool {
+    !["Routine:", "UAPI:", "keepalive"]
+        .iter()
+        .any(|s| line.contains(s))
+}
+async fn log(id: String, stream: impl AsyncRead + Unpin) {
+    // Read to EOF whatever the bytes are. Closing the pipe early would stop the worker.
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    let mut window = (Instant::now(), 0);
+    while reader.read_until(b'\n', &mut buf).await.unwrap_or(0) > 0 {
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end();
+        crate::admin::reset_counter(&mut window);
+        window.1 += u32::from(notable(line));
+        if notable(line) && window.1 <= 30 {
+            crate::pool::note(format_args!("{id}: {line}"))
+        }
+        buf.clear();
     }
 }
 pub fn restart_delay(delay: u64, uptime: Duration) -> u64 {

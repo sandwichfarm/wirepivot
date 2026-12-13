@@ -6,7 +6,7 @@ use crate::{
 use anyhow::Result;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -14,16 +14,28 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional_with_sizes},
     net::TcpStream,
+    sync::Notify,
     time::{Instant, timeout, timeout_at},
 };
 
+// One gateway serves for the life of the process. Exit edits replace workers in its pool.
 pub struct Gateway {
     pub pool: Shared,
-    pub exits: Vec<Arc<Backend>>,
     pub access: Access,
     pub traffic: AtomicU64,
+    pub failed: Arc<Notify>,
+    pub retiring: Mutex<Vec<Arc<Backend>>>,
 }
 impl Gateway {
+    pub fn new(pool: Shared, access: Access) -> Self {
+        Self {
+            pool,
+            access,
+            traffic: AtomicU64::new(0),
+            failed: Arc::new(Notify::new()),
+            retiring: Mutex::new(Vec::new()),
+        }
+    }
     pub async fn serve(&self, mut client: TcpStream) -> Result<()> {
         client.set_nodelay(true)?;
         let (budget, idle) = {
@@ -45,7 +57,7 @@ impl Gateway {
                 break;
             };
             let i = lease.index;
-            let exit = &self.exits[i];
+            let exit = lease.backend.clone().expect("routable exits have a worker");
             let until = deadline.min(Instant::now() + Duration::from_millis(budget * 500));
             let response = timeout_at(
                 until,
@@ -62,14 +74,18 @@ impl Gateway {
                     timeout(Duration::from_secs(idle), upstream.write_all(&req.pending)).await??;
                     self.traffic
                         .fetch_add(req.pending.len() as u64, Ordering::Relaxed);
-                    return relay(client, upstream, Duration::from_secs(idle), &self.traffic).await;
+                    let idle = Duration::from_secs(idle);
+                    return relay(client, upstream, idle, &self.traffic, exit.cut()).await;
                 }
-                Ok(Err(_)) => self.pool.lock().unwrap().observe(
-                    i,
-                    lease.generation,
-                    None,
-                    "upstream transport failed",
-                ),
+                Ok(Err(_)) => {
+                    // The exit may have been replaced while this attempt was in flight.
+                    let mut p = self.pool.lock().unwrap();
+                    let found = p.find(&exit);
+                    let reason = "upstream transport failed";
+                    found
+                        .into_iter()
+                        .for_each(|i| p.observe(i, lease.generation, None, reason));
+                }
                 Err(_) => (),
             }
             exit.wake.notify_one();
@@ -117,7 +133,13 @@ impl AsyncWrite for Meter<'_> {
         Pin::new(&mut self.socket).poll_shutdown(cx)
     }
 }
-async fn relay(a: TcpStream, b: TcpStream, idle: Duration, traffic: &AtomicU64) -> Result<()> {
+async fn relay(
+    a: TcpStream,
+    b: TcpStream,
+    idle: Duration,
+    traffic: &AtomicU64,
+    cut: impl Future<Output = ()>,
+) -> Result<()> {
     let bytes = AtomicU64::new(0);
     let mut a = Meter {
         socket: a,
@@ -130,10 +152,11 @@ async fn relay(a: TcpStream, b: TcpStream, idle: Duration, traffic: &AtomicU64) 
         traffic,
     };
     let copy = copy_bidirectional_with_sizes(&mut a, &mut b, 16384, 16384);
-    tokio::pin!(copy);
+    tokio::pin!(copy, cut);
     loop {
         tokio::select! {
         result=&mut copy=>{result?;break}
+        _=&mut cut=>break,
         _=tokio::time::sleep(idle)=>if bytes.swap(0,Ordering::Relaxed)==0{break}
         }
     }

@@ -573,6 +573,34 @@ wg_config="{client}"
     assert once() == b"a"
     request("policy", dict(request()["policy"], disabled=["external"]))
     assert "PrivateKey" not in json.dumps(request())
+    # Editing other exits neither interrupts this session nor resets the tunnel.
+    def tunnel():
+        return next(e for e in request()["exits"] if e["worker"]["id"] == "tunnel")
+
+    held, held_reader, label = connect()
+    assert label == b"a"
+    first = request()
+    oldest = tunnel()["worker"]["history"][-1]
+    spare = dict(remote, id="spare", socks=f"{HOST}:{port()}")
+    for change in (dict(action="add", exit=spare),
+                   dict(action="edit", exit=dict(spare, city="Lyon", secret="")),
+                   dict(action="remove", id="spare")):
+        edit(**change)
+        assert once() == b"a"
+        held.sendall(b"ping\n")
+        assert held_reader.readline() == b"aping\n"
+    assert tunnel()["state"] == "Ready"
+    assert tunnel()["worker"]["history"][-1] == oldest
+    assert request()["uptime"] >= first["uptime"]
+    # A new profile drains the old worker's sessions, then replaces it.
+    started = time.monotonic()
+    edit("edit", exit=dict(managed, secret=managed["secret"] + "# rotated\n"))
+    assert held_reader.read(1) == b""
+    assert time.monotonic() - started >= 0.8
+    held.close()
+    held_reader.close()
+    ready(1)
+    assert once() == b"a"
     assert request()["policy"]["order"] == ["external", "tunnel"]
     edit("edit", 422, exit=dict(managed, managed=False))
     stop(service)
