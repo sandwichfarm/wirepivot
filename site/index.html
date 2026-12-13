@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Route SOCKS5 and HTTP CONNECT traffic through a pool of warm wireproxy tunnels. A self-hosted Rust gateway with four rotation policies."
+    />
+    <title>wirepivot · One proxy for multiple WireGuard exits</title>
+    <link rel="canonical" href="https://wirepivot.sandwich.farm/" />
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="./site.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" class="brand"
+        ><img src="/mark.svg" width="36" height="36" alt="" />wirepivot</a
+      >
+      <nav>
+        <a href="/docs/">Docs</a
+        ><a href="https://github.com/sandwichfarm/wirepivot"
+          >GitHub <span>Private</span
+          ><svg aria-hidden="true" viewBox="0 0 16 16">
+            <path d="M3 13 13 3M4 3h9v9" /></svg
+        ></a>
+      </nav>
+    </header>
+    <main>
+      <article>
+        <div class="eyebrow"><span></span> Built for wireproxy</div>
+        <h1>One proxy.<br /><em>Multiple exits.</em></h1>
+        <p>
+          Give your apps one SOCKS5 or HTTP CONNECT address. Wirepivot routes
+          each new connection through a healthy WireGuard tunnel and keeps the
+          backups warm.
+        </p>
+        <div class="actions">
+          <a href="/docs/start.html" class="button"
+            >Get started
+            <svg aria-hidden="true" viewBox="0 0 16 16">
+              <path d="M1 8h14M9 2l6 6-6 6" /></svg></a
+          ><a href="/docs/routing.html">How rotation works</a>
+        </div>
+        <div class="platform">
+          Rust <b>·</b> Linux &amp; macOS <b>·</b> Docker optional
+        </div>
+      </article>
+      <figure>
+        <a href="#console" aria-label="Enlarge the admin console screenshot"
+          ><img
+            src="/console.png"
+            alt="The wirepivot admin console showing 1,284 connections across four healthy exits using round robin"
+        /></a>
+        <figcaption>
+          <span>Optional admin console</span><span>Sample data</span>
+        </figcaption>
+      </figure>
+    </main>
+    <footer>
+      <span>By <a href="https://sandwich.farm">sandwich.farm</a></span
+      ><a href="https://github.com/windtf/wireproxy">Upstream wireproxy ↗</a>
+    </footer>
+    <a id="console" href="#" aria-label="Close screenshot"
+      ><img src="/console.png" alt="Enlarged gateway overview" /><span
+        >Close ×</span
+      ></a
+    >
+  </body>
+</html>

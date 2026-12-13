@@ -1,0 +1,39 @@
+listen = "127.0.0.1:1080"
+allow_anonymous = true
+# Enable domain requests only for trusted clients with filtered egress.
+allow_domains = true
+wireproxy = "/usr/local/bin/wireproxy"
+policy = "round_robin"
+# Replace with your own HTTPS endpoints that return 204.
+probe_urls = ["https://checks.example.org/ready"]
+
+[tuning]
+min = 15
+max = 45
+interval = 5
+timeout = 2
+passes = 2
+hold = 10
+total = 4096
+limit = 1024
+budget = 4
+idle = 300
+
+# [admin]
+# listen = "127.0.0.1:9090"
+# token_file = "/etc/wirepivot/admin.token"
+# state_file = "/var/lib/wirepivot/policy.json"
+
+[[exits]]
+id = "ams-01"
+city = "Amsterdam"
+country = "nl"
+socks = "127.0.0.1:12001"
+wg_config = "/etc/wirepivot/ams.conf"
+
+[[exits]]
+id = "fra-02"
+city = "Frankfurt"
+country = "de"
+socks = "127.0.0.1:12002"
+wg_config = "/etc/wirepivot/fra.conf"

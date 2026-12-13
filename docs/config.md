@@ -1,0 +1,41 @@
+# Configuration reference
+
+Use TOML. Unknown fields fail validation. Bootstrap changes require restarting the gateway. The [admin console](./admin.md) can update routing without a restart.
+
+## Listener
+
+| Field | Meaning |
+| --- | --- |
+| listen | A literal address and nonzero port shared by both protocols |
+| allow_anonymous | Explicit loopback-only opt-in, default false |
+| client_auth | Path to an owner-only file containing one username:password pair. Required off loopback |
+| clients | List of allowed client CIDRs. Required for non-loopback listeners |
+| allow_private | List of explicit exceptions to reserved destination IP restrictions |
+| allow_domains | Accept DNS names for resolution by the upstream. Default false |
+| policy | [Selection mode](./routing.md), defaults to round_robin |
+| drain_seconds | Grace period on shutdown, default 30 |
+| wireproxy | Absolute path to a trusted executable for managed exits |
+| probe_urls | One to eight HTTPS URLs that return 204 |
+| probe_ca | Optional PEM trust anchor for a private health endpoint |
+
+## Exits
+
+Add one to 128 **[[exits]]** tables. Each needs a unique **id** of up to 48 ASCII letters, numbers, underscores or hyphens and a unique **socks** address with port. The optional **city** and **country** labels are for display. Worker addresses can use service names in external mode.
+
+A managed worker requires **wg_config** and a loopback SOCKS address. Wirepivot generates independent credentials in an owner-only temporary wrapper for each worker. An external worker uses **auth_file** for credentials. This is mandatory for external addresses outside loopback. Passwords must contain 12–255 printable ASCII characters without spaces. Proxy and admin secrets are separate.
+
+## Tuning
+
+All time values are seconds. Set these keys under **[tuning]**.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| min / max | 15 / 45 | Random window bounds, 1–86400 |
+| interval / timeout | 5 / 2 | Probe spacing up to 300 and a shorter positive deadline |
+| passes | 2 | Consecutive checks for recovery, 1–20 |
+| hold | 10 | Priority failback delay, 0–3600 |
+| total / limit | 4096 / 1024 | Gateway and per-exit connections, up to 1 million total |
+| budget | 4 | Combined upstream setup budget, 1–120. Each attempt gets half |
+| idle | 300 | Inactivity sampling interval, 1–86400. Streams can last up to two intervals without traffic |
+
+Size limits for available memory and file descriptors. Each active stream needs two sockets at the gateway and two 16 KiB relay buffers, plus runtime and worker overhead. Additional sockets are used during probes and setup.

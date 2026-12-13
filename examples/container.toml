@@ -1,0 +1,15 @@
+listen = "0.0.0.0:1080"
+clients = ["172.29.55.0/24"]
+client_auth = "/etc/wirepivot/clients.auth"
+allow_domains = true
+wireproxy = "/usr/local/bin/wireproxy"
+policy = "round_robin"
+probe_urls = ["https://checks.example.org/ready"]
+[[exits]]
+id = "ams"
+wg_config = "/etc/wirepivot/ams.conf"
+socks = "127.0.0.1:12001"
+[[exits]]
+id = "fra"
+wg_config = "/etc/wirepivot/fra.conf"
+socks = "127.0.0.1:12002"

@@ -1,0 +1,15 @@
+target/
+node_modules/
+.vitepress/cache/
+.vitepress/dist/
+coverage/
+*.profraw
+*.conf
+*.key
+.env*
+.bunny/
+.DS_Store
+playwright-report/
+test-results/
+out/
+config/

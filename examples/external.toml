@@ -1,0 +1,10 @@
+listen = "127.0.0.1:1080"
+allow_anonymous = true
+policy = "failover"
+probe_urls = ["https://checks.example.org/ready"]
+[[exits]]
+id = "first"
+socks = "127.0.0.1:12001"
+[[exits]]
+id = "second"
+socks = "127.0.0.1:12002"

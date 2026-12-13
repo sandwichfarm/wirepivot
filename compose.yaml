@@ -1,0 +1,23 @@
+services:
+  wireproxy:
+    image: ghcr.io/sandwichfarm/wirepivot:latest
+    init: true
+    command: ["serve", "/etc/wirepivot/gateway.toml"]
+    volumes:
+      - ./config:/etc/wirepivot:ro
+    networks: [proxies, egress]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=16m
+networks:
+  proxies:
+    name: proxies
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.55.0/24
+  egress: {}
