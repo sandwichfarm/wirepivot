@@ -6,6 +6,8 @@ Use a dedicated account, protected configuration directories and verified upstre
 
 A SOCKS client can resolve hostnames before contacting the proxy. Use socks5h for remote resolution. Leave allow_domains off for untrusted clients. A hostname can resolve to a private or metadata address inside the tunnel. A gateway cannot enforce a post-resolution IP policy when the worker resolves the hostname. Filter destinations at the actual egress point, including private and metadata networks, and restrict outbound ports there.
 
+The console's Mullvad relay browser is the one feature that makes the gateway connect out on its own. It calls `api.mullvad.net` over TLS from the gateway host, not through an exit, so Mullvad sees the host's address. Mullvad account numbers are relayed for one request and never stored or logged. Set `mullvad_api = ""` under `[admin]` to turn this off.
+
 SOCKS username/password and HTTP Basic send credentials over the client-to-gateway connection without encryption. Use a private, authenticated encrypted transport across untrusted links. The same applies to remote upstream SOCKS credentials. Use end-to-end TLS for applications. Keep the listener off the public Internet.
 
 ## Diagnosing problems
