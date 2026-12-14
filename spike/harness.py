@@ -7,6 +7,8 @@ reports each request's outcome. Only synthetic keys and loopback traffic.
     WIREPROXY=~/go/bin/wireproxy OPENSSL=/opt/homebrew/opt/openssl@3/bin/openssl \
         python3 spike/harness.py [scenario ...]
 
+Set HANDOVER=1 to turn on the experimental make-before-break handover.
+
 A request is one echoed line. Like an HTTP keep-alive client, the workload
 checks whether a reused connection was closed while idle before sending on it
 (urllib3's is_connection_dropped). Such a close is absorbed: the client opens
@@ -54,6 +56,7 @@ interval = 2
 timeout = 1
 idle = 30
 {os.environ.get("TUNING", "")}
+{"handover = true" if os.environ.get("HANDOVER") else ""}
 [admin]
 listen = "{HOST}:{self.api}"
 token_file = "{tmp / "token"}"

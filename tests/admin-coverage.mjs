@@ -316,9 +316,12 @@ try {
   await fill(5, 100);
   await visible("per-exit limit exceeds");
   await fill(5, 4000);
+  await visible("Experimental");
+  await page.getByRole("switch", { name: "Seamless exit changes" }).click();
   await click("Review changes");
   await visible("Validation passed");
   await visible("Treat degraded exits as failed");
+  await visible("Seamless exit changes");
   nextError = 422;
   await click("Apply revision 44");
   await visible("outside the allowed range");
@@ -327,6 +330,7 @@ try {
   assert.deepEqual(data.policy.disabled, ["lon-04"]);
   assert.equal(data.policy.order[0], "fra-02");
   assert.equal(data.policy.policy, "random");
+  assert.equal(data.policy.tuning.handover, true);
   assert.deepEqual(
     [data.policy.tuning.min, data.policy.tuning.max, data.policy.tuning.warm],
     [600, 90065, 2],
@@ -343,6 +347,7 @@ try {
     ...cities.map((city, k) => ({
       state: k ? "Cold" : "Degraded",
       health: k ? "Warming" : "Degraded",
+      handover: !k,
       worker: {
         ...data.exits[0].worker,
         id: city.toLowerCase() + "-01",
@@ -365,6 +370,7 @@ try {
   await page.locator(".coldsum").click();
   await page.getByText("oslo-01").click();
   await visible("A recent probe failed or responses are slow");
+  await visible("Changing tunnels");
   data.policy.tuning.degraded = true;
   data.policy.revision++;
   await page.clock.fastForward(5100);

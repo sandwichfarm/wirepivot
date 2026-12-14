@@ -145,6 +145,12 @@ impl Pool {
         if self.policy.policy != p.policy {
             self.current = None
         }
+        // Turning handover off, or disabling the exit, lets a standby tunnel drain now.
+        for w in &mut self.workers {
+            if !p.tuning.handover || p.disabled.contains(&w.id) {
+                w.standby.take().iter().for_each(|b| b.release())
+            }
+        }
         self.policy = p;
         self.rebalance();
     }
@@ -182,7 +188,8 @@ impl Pool {
     }
     pub fn standby(&self, i: usize) -> Option<&Arc<Backend>> {
         let w = &self.workers[i];
-        let usable = matches!(self.state(i), Health::Warming | Health::Recovering);
+        let usable = self.policy.tuning.handover
+            && matches!(self.state(i), Health::Warming | Health::Recovering);
         w.standby.as_ref().filter(|b| usable && !b.is_cut())
     }
     // Down, or degraded when degraded exits count as failed.

@@ -97,6 +97,11 @@ pub struct Tuning {
     pub limit: u64,
     pub budget: u64,
     pub idle: u64,
+    // Experimental. When an exit's tunnel is replaced by one with another WireGuard
+    // identity, run both: the old one takes new sessions until the new one is ready,
+    // then drains. Left out of state files while off, so older releases still load them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub handover: bool,
 }
 impl Default for Tuning {
     fn default() -> Self {
@@ -116,6 +121,7 @@ impl Default for Tuning {
             limit: 1024,
             budget: 4,
             idle: 300,
+            handover: false,
         }
     }
 }

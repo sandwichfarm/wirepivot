@@ -626,28 +626,60 @@ wg_config="{client}"
     held_reader.close()
     ready(1)
     assert once() == b"a"
-    # Moving the only exit's profile to another server is make-before-break:
-    # the old tunnel keeps its open session and takes every new one until the
-    # new tunnel is ready, then drains. No session fails to connect meanwhile.
+    # Moving the only exit's profile to another server. Without handover the
+    # new tunnel waits for the old one to stop, so new sessions are refused.
     launch(WP, "-s", "-c", str(tmp / "b-peer.conf"))
-    for old, new, profile in ((b"a", b"b", (tmp / "b.conf").read_text()),
-                              (b"b", b"a", managed["secret"])):
+    profiles = {b"a": managed["secret"], b"b": (tmp / "b.conf").read_text()}
+
+    def attempt():
+        try:
+            return once()
+        except (AssertionError, OSError):
+            return None
+
+    assert '"handover"' not in state.read_text()
+    edit("edit", exit=dict(managed, secret=profiles[b"b"]))
+    seen = []
+    until(lambda: seen.append(attempt()) or seen[-1] == b"b")
+    assert None in seen, seen
+    ready(1)
+    # With the experimental handover on, the switch is make-before-break: the
+    # old tunnel keeps its open session and takes every new one until the new
+    # tunnel is ready, then drains. A second edit before then keeps the same
+    # stand-in. No new session is refused meanwhile.
+    policy = request()["policy"]
+    request("policy", dict(policy, tuning=dict(policy["tuning"], handover=True)))
+    assert '"handover":true' in state.read_text()
+    for old, new, edits in ((b"b", b"a", [profiles[b"a"]]),
+                            (b"a", b"b", [profiles[b"b"], profiles[b"b"] + "# again\n"])):
         held, held_reader, label = connect()
         assert label == old
-        edit("edit", exit=dict(managed, secret=profile))
-        seen = []
+        for profile in edits:
+            edit("edit", exit=dict(managed, secret=profile))
+        seen, handover = [], False
         while new not in seen:
             assert len(seen) < 200, seen
             seen.append(once())
+            handover = handover or tunnel()["handover"]
             held.sendall(b"ping\n")
             assert held_reader.readline() == old + b"ping\n"
             time.sleep(0.1)
-        assert set(seen) == {old, new}
-        assert seen.index(new) > 0
+        assert set(seen) == {old, new} and seen.index(new) > 0 and handover
         held.close()
         held_reader.close()
         until(lambda: tunnel()["worker"]["count"] == 0)
         ready(1)
+    # The same key and server cannot overlap, so that edit still waits.
+    edit("edit", exit=dict(managed, secret=profiles[b"b"] + "# same\n"))
+    assert not tunnel()["handover"]
+    ready(1)
+    assert once() == b"b"
+    policy = request()["policy"]
+    request("policy", dict(policy, tuning=dict(policy["tuning"], handover=False)))
+    assert '"handover"' not in state.read_text()
+    edit("edit", exit=managed)
+    ready(1)
+    assert once() == b"a"
     assert request()["policy"]["order"] == ["external", "tunnel"]
     edit("edit", 422, exit=dict(managed, managed=False))
     # Imports add several profiles in one revision, or none of them.

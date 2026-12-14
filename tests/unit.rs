@@ -1254,3 +1254,99 @@ fn durations_and_older_settings() {
         assert!(c.validate().is_err(), "{bad}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handover_standby_takes_sessions_until_the_successor_is_ready() {
+    use wirepivot::{
+        pool::Lease,
+        worker::{Backend, Runtime, connector},
+    };
+    let settings: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='127.0.0.1:9'",
+    )
+    .unwrap();
+    let tuning = Tuning {
+        passes: 1,
+        handover: true,
+        ..Default::default()
+    };
+    let p = tokio::task::spawn_blocking(move || tuned(&["a", "b"], Mode::Failover, tuning, true))
+        .await
+        .unwrap();
+    let old = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    up(&p, 1);
+    p.lock().unwrap().workers[0].standby = Some(old.clone());
+    // The successor is still warming, so new sessions go to the old tunnel.
+    assert_eq!(states(&p), [Health::Warming, Health::Ready]);
+    {
+        let lease = Lease::acquire(&p, None).unwrap();
+        assert_eq!(lease.index, 0);
+        assert!(Arc::ptr_eq(lease.backend.as_ref().unwrap(), &old));
+        assert_eq!(p.lock().unwrap().workers[0].count, 1);
+    }
+    assert_eq!(p.lock().unwrap().workers[0].count, 0);
+    // A session from the standby still counts against the exit after the switch.
+    let held = Lease::acquire(&p, None).unwrap();
+    up(&p, 0);
+    assert!(p.lock().unwrap().standby(0).is_none());
+    let lease = Lease::acquire(&p, None).unwrap();
+    assert!(!Arc::ptr_eq(lease.backend.as_ref().unwrap(), &old));
+    drop(lease);
+    assert_eq!(p.lock().unwrap().workers[0].count, 1);
+    drop(held);
+    assert_eq!(p.lock().unwrap().workers[0].count, 0);
+    // Without handover, or once the exit is disabled, the standby lets go.
+    let reset = |p: &Shared, f: &dyn Fn(&mut Policy)| {
+        let mut p = p.lock().unwrap();
+        let generation = p.workers[0].generation;
+        p.fail(0, generation, "fixture");
+        p.workers[0].standby = Some(old.clone());
+        let mut policy = p.policy.clone();
+        f(&mut policy);
+        p.install(policy);
+        p.workers[0].standby.is_some()
+    };
+    assert!(reset(&p, &|_| ()));
+    assert!(p.lock().unwrap().standby(0).is_none());
+    assert!(!reset(&p, &|q| q.tuning.handover = false));
+    assert!(!reset(&p, &|q| {
+        q.tuning.handover = true;
+        q.disabled = vec!["a".into()]
+    }));
+    // A held tunnel keeps running after it retires, until it is released.
+    let runtime = Arc::new(Runtime {
+        urls: vec![],
+        tls: connector(&settings).unwrap(),
+        drain: Duration::from_secs(5),
+    });
+    tokio::spawn(old.clone().run(
+        p.clone(),
+        vec![],
+        runtime,
+        Arc::new(tokio::sync::Notify::new()),
+    ));
+    old.hold();
+    old.retire();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!old.is_cut());
+    old.release();
+    tokio::time::timeout(Duration::from_secs(3), old.stopped())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn handover_is_off_by_default_and_left_out_of_state() {
+    let off = serde_json::to_value(Tuning::default()).unwrap();
+    assert!(off.get("handover").is_none());
+    let on = Tuning {
+        handover: true,
+        ..Default::default()
+    };
+    assert_eq!(serde_json::to_value(on).unwrap()["handover"], true);
+    let parsed: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\n[tuning]\nhandover=true",
+    )
+    .unwrap();
+    assert!(parsed.tuning.handover);
+}

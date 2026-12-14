@@ -28,6 +28,8 @@ use tokio_rustls::{
 const RETIRING: u8 = 1;
 const CUT: u8 = 2;
 const STOPPED: u8 = 3;
+// Longest a retiring tunnel stands in for a successor that never becomes ready.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Backend {
     pub id: String,
@@ -205,7 +207,7 @@ impl Backend {
         self.until(RETIRING).await;
         // Make before break: the drain window starts once the successor is ready.
         let mut held = self.held.subscribe();
-        let _ = timeout(Duration::from_secs(60), held.wait_for(|h| !*h)).await;
+        let _ = timeout(HANDOVER_LIMIT, held.wait_for(|h| !*h)).await;
         let mut sessions = self.sessions.subscribe();
         let _ = timeout(runtime.drain, sessions.wait_for(|n| *n == 0)).await;
         self.phase.send_replace(CUT);

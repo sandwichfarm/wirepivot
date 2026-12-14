@@ -49,5 +49,6 @@ Time values are seconds. **min** and **max** also accept durations such as `"45s
 | total / limit | 4096 / 1024 | Gateway and per-exit connections, up to 1 million total |
 | budget | 4 | Combined upstream setup budget, 1–120. Each attempt gets half |
 | idle | 300 | Inactivity sampling interval, 1–86400. Streams can last up to two intervals without traffic |
+| handover | false | **Experimental.** When a managed exit's profile changes to another WireGuard key or server, run the old and new tunnels side by side. The old tunnel keeps its streams and takes new ones until the new tunnel passes its checks, for at most 60 s. Then it drains for up to `drain_seconds`. A new tunnel whose SOCKS address is still held starts on a spare port of the same host. A change that keeps both the key and the server still waits for the old tunnel to stop |
 
 Size limits for available memory and file descriptors. Each active stream needs two sockets at the gateway and two 16 KiB relay buffers, plus runtime and worker overhead. Additional sockets are used during probes and setup.

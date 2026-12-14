@@ -2,6 +2,8 @@
 
 The question: when wirepivot changes exits, can a client's open connection carry on without a disconnect?
 
+> **Update:** the make-before-break prototype in section 4 is now hardened and ships behind an experimental setting, off by default: `[tuning] handover = true`, or **Seamless exit changes** under Configuration → Health & limits. With it off, behaviour matches the earlier releases. See `docs/config.md`. Run the harness with `HANDOVER=1` to turn it on.
+
 ## Short answer
 
 An open TCP connection cannot move to a different exit. No proxy can do this, at any level of the stack. Two other changes do work:

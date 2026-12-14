@@ -122,9 +122,12 @@ async fn main() -> Result<()> {
         .unwrap()
         .workers
         .iter()
-        .filter_map(|w| w.backend.clone())
+        .flat_map(|w| w.backend.iter().chain(&w.standby).cloned())
         .collect();
-    backends.iter().for_each(|b| b.retire());
+    backends.iter().for_each(|b| {
+        b.release();
+        b.retire()
+    });
     for b in backends {
         b.stopped().await
     }

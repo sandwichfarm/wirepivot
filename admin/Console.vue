@@ -93,6 +93,7 @@ const optional = ["slow", "warm"];
 const toggles = {
   schedule: "Rotate on a schedule",
   degraded: "Treat degraded exits as failed",
+  handover: "Seamless exit changes",
 };
 const spans = { min: "Shortest", max: "Longest" };
 // Exit lists longer than this get a filter, jumps and typed positions.
@@ -142,8 +143,9 @@ const selected = ref(0),
   range = ref("1h");
 const exits = computed(() =>
   snapshot.value.exits.map(
-    ({ worker, state, health, web_socks, has_credentials }) => ({
+    ({ worker, state, health, web_socks, has_credentials, handover }) => ({
       has_credentials,
+      handover,
       web_socks,
       ...worker,
       health,
@@ -196,6 +198,8 @@ const decimal = (n) => n.toLocaleString("en-US");
 function unpack(p, list) {
   return {
     ...p.tuning,
+    // Left out of the policy while off.
+    handover: !!p.tuning.handover,
     min: format(p.tuning.min),
     max: format(p.tuning.max),
     policy: modes.indexOf(p.policy),
@@ -1694,6 +1698,10 @@ async function copy() {
                   configuration.</small
                 >
               </div>
+              <div class="hint" v-if="focus.handover">
+                <Info />Changing tunnels. The previous tunnel takes new
+                connections until this one passes its checks.
+              </div>
               <div class="details">
                 <div>
                   Open streams<strong>{{ count(focus) }}</strong>
@@ -2164,6 +2172,32 @@ async function copy() {
                   ? "When an exit reaches capacity, new connections use a ready spare."
                   : "Consecutive failed checks remove a ready exit. A stopped worker is removed at once. A failed check below the limit, or a probe slower than the degraded limit (0 is off), marks an exit degraded."
               }}
+            </div>
+          </section>
+          <section class="panel padded">
+            <h2>Exit changes <span class="experimental">Experimental</span></h2>
+            <p>What new connections do while an exit's profile changes.</p>
+            <div class="opt">
+              <button
+                class="plain toggle"
+                role="switch"
+                aria-label="Seamless exit changes"
+                :aria-checked="draft.handover"
+                @click="draft.handover = !draft.handover"
+              >
+                <i />
+              </button>
+              <div>
+                <b>Seamless exit changes</b
+                ><small
+                  >When an exit moves to another server or key, run the old and
+                  new tunnels side by side. The old tunnel keeps its open
+                  connections and takes new ones until the new tunnel passes its
+                  checks, then drains. When off, new connections to that exit
+                  fail until the old tunnel has stopped. A change that keeps
+                  both the key and the server still switches the old way.</small
+                >
+              </div>
             </div>
           </section>
         </div>
