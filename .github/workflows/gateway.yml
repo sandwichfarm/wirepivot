@@ -176,3 +176,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/image.sh
+  # The deployment ships the newest published image on main and does nothing when that has
+  # not changed. Ask it to look now instead of waiting for its schedule, which GitHub fires
+  # rarely. The token may only dispatch workflows in that one repository.
+  deploy:
+    needs: [admin, rust, release]
+    if: |
+      always() && vars.DEPLOY_REPOSITORY != '' &&
+      github.repository == 'sandwichfarm/wirepivot' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.admin.result == 'success' && needs.rust.result == 'success' &&
+      (needs.release.result == 'success' || needs.release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
+          DEPLOY_REPOSITORY: ${{ vars.DEPLOY_REPOSITORY }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then echo '::error::DEPLOY_DISPATCH_TOKEN is not set'; exit 1; fi
+          gh workflow run release.yml --repo "$DEPLOY_REPOSITORY" --ref main
