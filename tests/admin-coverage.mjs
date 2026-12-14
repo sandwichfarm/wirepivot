@@ -825,8 +825,8 @@ try {
     ],
     "continent",
     [
-      "Not all of your exits have a country defined: 1 of 4 are missing one.",
-      "1 of your exits have a country code with no known continent.",
+      "Not all of your exits have a country defined: 1 of 4 is missing one.",
+      "Some of your exits have a country code with no known continent: 1 of 4.",
       "All of your exits are on one continent. A different country is used instead.",
     ],
   );

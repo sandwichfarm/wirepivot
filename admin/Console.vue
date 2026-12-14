@@ -979,7 +979,8 @@ const placeNotes = computed(() => {
           n +
           " of " +
           list.length +
-          " are missing one.",
+          (n === 1 ? " is" : " are") +
+          " missing one.",
       );
   };
   if (level === "city") lack("city", "city");
@@ -987,7 +988,13 @@ const placeNotes = computed(() => {
   const unknown = list.filter((e) => e.cc && !e.continent).length;
   if (level === "continent" && unknown)
     out.push(
-      unknown + " of " + who + " have a country code with no known continent.",
+      "Some of " +
+        who +
+        " have a country code with no known continent: " +
+        unknown +
+        " of " +
+        list.length +
+        ".",
     );
   const pairs = (l) => list.some((a) => list.some((b) => apart(a, b, l)));
   if (!pairs(level)) {
