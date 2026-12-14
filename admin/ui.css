@@ -3135,3 +3135,15 @@ code.named {
     justify-content: flex-start;
   }
 }
+/* Seven tabs: keep them inside narrow screens, and scroll rather than widen the page. */
+@media (max-width: 780px) {
+  .top nav {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+}
+@media (max-width: 460px) {
+  .top .wrap nav button {
+    font-size: 13px;
+  }
+}
