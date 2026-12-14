@@ -244,7 +244,7 @@ fn configuration() {
     let mut wg = tempfile::NamedTempFile::new().unwrap();
     let simple = "\n[Interface]\nPrivateKey = test\nAddress = 10.1.0.1\nDNS = 10.0.0.1\n[Peer]\nAllowedIPs = 0.0.0.0/0";
     writeln!(wg, "{simple}").unwrap();
-    assert_eq!(validate_wg(wg.path()).unwrap(), "test");
+    assert_eq!(validate_wg(wg.path()).unwrap(), "test\0");
     writeln!(wg, "PostUp = false").unwrap();
     assert!(validate_wg(wg.path()).is_err());
     let mut c:Settings=toml::from_str("listen = '127.0.0.1:1080'\nallow_anonymous=true\nprobe_urls=['https://example.org/']\n[[exits]]\nid='local'\nsocks='127.0.0.1:7890'").unwrap();
@@ -552,8 +552,9 @@ fn invalid_local_files_and_routes() {
     file.write_all(&[255]).unwrap();
     assert!(read(file.path(), true).is_err());
     let mut wg = tempfile::NamedTempFile::new().unwrap();
-    writeln!(wg,"[Interface]\nPrivateKey = fixture\nDNS = ::1\nMTU = 1280\nListenPort = 1234\n[Peer]\nAllowedIPs = ::/0").unwrap();
-    assert_eq!(validate_wg(wg.path()).unwrap(), "fixture");
+    writeln!(wg,"[Interface]\nPrivateKey = fixture\nDNS = ::1\nMTU = 1280\nListenPort = 1234\n[Peer]\nPublicKey = peer\nAllowedIPs = ::/0").unwrap();
+    // One device key may serve many peers. The pair identifies the tunnel.
+    assert_eq!(validate_wg(wg.path()).unwrap(), "fixture\0peer");
     writeln!(wg, "malformed").unwrap();
     assert!(validate_wg(wg.path()).is_err());
     let mut file = tempfile::NamedTempFile::new().unwrap();

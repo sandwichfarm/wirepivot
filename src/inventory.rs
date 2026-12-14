@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Write,
     path::Path,
     sync::{Arc, Mutex},
@@ -18,6 +18,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 const MAX_STATE: usize = 16 * 1024 * 1024;
+const FIRST_PORT: u16 = 12001;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +46,10 @@ pub enum Edit {
     },
     Remove {
         id: String,
+    },
+    // Several uploaded profiles, added in one revision or not at all.
+    Import {
+        exits: Vec<Definition>,
     },
 }
 
@@ -75,6 +80,10 @@ impl Edit {
                 }
                 *old = exit;
             }
+            Self::Import { exits } => {
+                ensure!(!exits.is_empty(), "nothing to import");
+                entries.extend(exits)
+            }
             Self::Remove { id } => {
                 let count = entries.len();
                 entries.retain(|e| e.id != id);
@@ -82,6 +91,31 @@ impl Edit {
             }
         }
         Ok(entries)
+    }
+}
+
+/// Give managed exits without a SOCKS address a free loopback port.
+pub fn assign_ports(entries: &mut [Definition], cfg: &Settings) {
+    let taken: HashSet<u16> = cfg
+        .exits
+        .iter()
+        .map(|e| e.socks.as_str())
+        .chain(entries.iter().map(|e| e.socks.as_str()))
+        .filter_map(|s| s.parse::<std::net::SocketAddr>().ok())
+        .chain(std::iter::once(cfg.listen))
+        .chain(cfg.admin.as_ref().map(|a| a.listen))
+        .map(|a| a.port())
+        .collect();
+    let mut ports = (FIRST_PORT..=u16::MAX)
+        .filter(|p| !taken.contains(p) && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok());
+    for e in entries
+        .iter_mut()
+        .filter(|e| e.managed && e.socks.is_empty())
+    {
+        // Ports only increase, so one never repeats within a batch.
+        if let Some(port) = ports.next() {
+            e.socks = format!("127.0.0.1:{port}");
+        }
     }
 }
 

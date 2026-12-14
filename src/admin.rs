@@ -1,7 +1,7 @@
 use crate::{
     config::{self, Policy, Settings},
     endpoint,
-    inventory::{Edit, Inventory, Saved},
+    inventory::{self, Edit, Inventory, Saved},
     pool::{Health, Worker, now},
     protocol::equal,
 };
@@ -79,6 +79,7 @@ impl Control {
         data.web_exits = edit
             .apply(data.web_exits)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        inventory::assign_ports(&mut data.web_exits, &self.cfg);
         let (next, plan) = Inventory::prepare(self.cfg.clone(), Some(data), Some(&current))
             .await
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
@@ -338,7 +339,7 @@ pub fn routes(app: App) -> Router {
         .layer(DefaultBodyLimit::max(16384))
         .route(
             "/api/exits",
-            post(edit_exit).layer(DefaultBodyLimit::max(128 * 1024)),
+            post(edit_exit).layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .layer(from_fn_with_state(app.clone(), authorize))
         .with_state(app)

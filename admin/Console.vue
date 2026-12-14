@@ -1,5 +1,15 @@
 <script setup>
 import { ref, computed, onUnmounted } from "vue";
+import Suggest from "./Suggest.vue";
+import {
+  readProfile,
+  guess,
+  unique,
+  unzip,
+  countries,
+  cities,
+  countryName,
+} from "./wg.js";
 import {
   Plus,
   Pencil,
@@ -34,6 +44,9 @@ import {
   Info,
   Copy,
   LogOut,
+  Upload,
+  X,
+  FileWarning,
 } from "lucide-vue-next";
 const page = ref("Overview");
 const tabs = [
@@ -257,9 +270,217 @@ async function applyExit() {
     notice.value = "Exit pool updated. Changed exits are restarting.";
   }
 }
+// Upload: read WireGuard profiles in the browser, guess where each exit is,
+// and let the user confirm or correct every row before one import.
+const importing = ref(null),
+  dragging = ref(false),
+  picker = ref(null);
+const canImport = computed(
+  () =>
+    snapshot.value.web_exits &&
+    snapshot.value.wireproxy &&
+    !changes.value.length &&
+    exits.value.length < 128,
+);
+const countryOptions = countries.map((c) => ({
+  value: c.code,
+  label: c.name,
+  hint: c.code.toUpperCase(),
+  cc: c.code,
+}));
+function cityOptions(cc) {
+  const used = exits.value.map((e) => ({ name: e.city, cc: e.cc }));
+  const seen = new Set();
+  // Cities in the exit's country come first. Others still match when typed.
+  return [...used, ...cities]
+    .filter((c) => c.name && !seen.has(c.name) && seen.add(c.name))
+    .sort((a, b) => (b.cc === cc) - (a.cc === cc))
+    .map((c) => ({ value: c.name, label: c.name, hint: countryName(c.cc) }));
+}
+const MAX_PROFILE = 64 * 1024;
+async function files(list) {
+  const out = [];
+  for (const file of list) {
+    if (/\.zip$/i.test(file.name) && file.size <= 8 * 1024 * 1024) {
+      try {
+        for (const entry of await unzip(await file.arrayBuffer()))
+          if (
+            /\.conf$/i.test(entry.name) &&
+            !/(^|\/)__MACOSX\//.test(entry.name)
+          )
+            out.push({
+              path: entry.name,
+              name: entry.name.replace(/^.*\//, ""),
+              size: entry.data?.length ?? 0,
+              text: entry.data && new TextDecoder().decode(entry.data),
+            });
+      } catch {
+        out.push({ name: file.name, size: 0, text: null });
+      }
+    } else
+      out.push({
+        name: file.name,
+        size: file.size,
+        text: file.size <= MAX_PROFILE ? await file.text() : null,
+      });
+  }
+  return out;
+}
+async function receive(list) {
+  dragging.value = false;
+  if (!canImport.value || !list.length) return;
+  const taken = new Set(exits.value.map((e) => e.id));
+  const seen = new Set();
+  const rows = [];
+  for (const f of await files(list)) {
+    const profile =
+      f.text === null || f.size > MAX_PROFILE
+        ? { error: "Not a WireGuard profile or too large" }
+        : readProfile(f.text);
+    const row = {
+      file: f.name,
+      text: profile.text,
+      error: profile.error,
+      id: "",
+      country: "",
+      city: "",
+      socks: "",
+      from: {},
+    };
+    if (!row.error && seen.has(profile.identity))
+      row.error = "Same key and peer as another file";
+    if (!row.error) {
+      seen.add(profile.identity);
+      const found = guess(f.path || f.name, profile);
+      row.id = unique(found.id, taken);
+      taken.add(row.id);
+      Object.assign(row, {
+        country: found.country,
+        city: found.city,
+        from: found.from,
+        guessed: { country: found.country, city: found.city },
+      });
+    }
+    rows.push(row);
+  }
+  if (rows.length) importing.value = { rows };
+  error.value = notice.value = "";
+}
+function choose(event) {
+  receive([...event.target.files]);
+  event.target.value = "";
+}
+function drop(event) {
+  dragging.value = false;
+  if (page.value === "Exits" && !editor.value)
+    receive([...(event.dataTransfer?.files || [])]);
+}
+function dragover(event) {
+  if (canImport.value && page.value === "Exits" && !editor.value)
+    dragging.value = event.dataTransfer.types.includes("Files");
+}
+const valid = (r) => !r.error;
+function idProblem(row) {
+  if (!/^[A-Za-z0-9_-]{1,48}$/.test(row.id))
+    return "Use 1–48 letters, digits, - or _";
+  const rows = importing.value.rows.filter(valid);
+  if (
+    exits.value.some((e) => e.id === row.id) ||
+    rows.filter((r) => r.id === row.id).length > 1
+  )
+    return "This ID is already used";
+  return "";
+}
+// Read only while the dialog is open.
+const importable = computed(() => importing.value.rows.filter(valid));
+const importBlocked = computed(
+  () =>
+    !importable.value.length ||
+    importable.value.some(idProblem) ||
+    exits.value.length + importable.value.length > 128,
+);
+function fillCountry(row, city) {
+  const known = cities.find((c) => c.name === city);
+  if (known && !row.country) row.country = known.cc;
+}
+function source(row, field) {
+  if (!row[field]) return "Not detected";
+  if (row[field] !== row.guessed[field]) return "Edited";
+  return row.from[field] === "file" ? "From profile" : "From file name";
+}
+function dropRow(i) {
+  importing.value.rows.splice(i, 1);
+  if (!importing.value.rows.length) importing.value = null;
+}
+async function confirmImport() {
+  const rows = importable.value;
+  const change = {
+    action: "import",
+    exits: rows.map((r) => ({
+      id: r.id,
+      city: r.city,
+      country: r.country,
+      managed: true,
+      socks: r.socks.trim(),
+      secret: r.text,
+    })),
+  };
+  if (await sync("exits", { revision: rev.value, change })) {
+    importing.value = null;
+    selected.value = exits.value.findIndex((e) => e.id === rows[0].id);
+    notice.value =
+      rows.length === 1
+        ? "Imported 1 exit. It routes once health checks pass."
+        : "Imported " +
+          rows.length +
+          " exits. They route once health checks pass.";
+  }
+}
+// Escape closes the dialog wherever focus is, unless a list consumed it.
+function escape(event) {
+  if (event.key === "Escape") importing.value = null;
+}
+window.addEventListener("keydown", escape);
+onUnmounted(() => window.removeEventListener("keydown", escape));
+// Inline country and city edits from the exit header.
+const placing = ref(null);
+function place(field) {
+  placing.value = {
+    field,
+    value: field === "country" ? focus.value.cc : focus.value.city,
+  };
+}
+async function setPlace(value) {
+  const { field } = placing.value;
+  const e = focus.value;
+  placing.value = null;
+  if (value === (field === "country" ? e.cc : e.city)) return;
+  const exit = {
+    id: e.id,
+    city: e.city,
+    country: e.cc,
+    managed: e.managed,
+    socks: e.web_socks,
+    secret: "",
+    [field]: value,
+  };
+  // A known city settles the country too.
+  const known = cities.find((c) => c.name === value);
+  if (field === "city" && known && !e.cc) exit.country = known.cc;
+  if (
+    await sync("exits", {
+      revision: rev.value,
+      change: { action: "edit", exit },
+    })
+  )
+    notice.value =
+      (field === "city" ? "City" : "Country") +
+      " updated. The exit kept running.";
+}
 function signOut() {
   endpointDraft.value = null;
   editor.value = null;
+  importing.value = placing.value = null;
   epoch++;
   clearInterval(timer);
   snapshot.value = null;
@@ -285,7 +506,9 @@ async function request(path, data) {
   });
   if (path === "exits" && r.status === 422)
     throw Error(
-      "Check the exit ID, SOCKS address and credentials or profile. IDs, addresses and WireGuard keys must be unique.",
+      data.change.action === "import"
+        ? "The gateway refused the import. A profile may already be in the pool with the same key and peer, or a SOCKS address may be taken."
+        : "Check the exit ID, SOCKS address and credentials or profile. IDs and addresses must be unique, and so must each WireGuard key and peer pair.",
     );
   if (path === "endpoint" && r.status === 422)
     throw Error(
@@ -359,6 +582,7 @@ onUnmounted(() => clearInterval(timer));
 function go(name) {
   endpointDraft.value = null;
   editor.value = null;
+  importing.value = placing.value = null;
   error.value = "";
   page.value = name;
   notice.value = "";
@@ -623,8 +847,134 @@ async function copy() {
         </button>
       </div>
     </header>
-    <main class="wrap">
-      <div class="alert error" v-if="error" role="alert">{{ error }}</div>
+    <main
+      class="wrap"
+      @dragover.prevent="dragover"
+      @dragleave.self="dragging = false"
+      @drop.prevent="drop"
+    >
+      <div class="dropping" v-if="dragging" @dragleave="dragging = false">
+        <div>
+          <Upload /><b>Drop to import WireGuard profiles</b
+          ><small>.conf files or a provider's .zip</small>
+        </div>
+      </div>
+      <div class="modal-back" v-if="importing">
+        <form
+          class="panel modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="import-title"
+          autocomplete="off"
+          @submit.prevent="confirmImport"
+        >
+          <div class="heading">
+            <h2 id="import-title">Import WireGuard profiles</h2>
+            <button
+              type="button"
+              class="plain right"
+              aria-label="Close"
+              @click="importing = null"
+            >
+              <X />
+            </button>
+          </div>
+          <p>
+            Check the guesses below and correct any that are wrong. Country and
+            city are optional labels.
+          </p>
+          <div class="alert error" role="alert" v-if="error">{{ error }}</div>
+          <div class="imports">
+            <div class="line head">
+              <span>File</span><span>Exit ID</span><span>Country</span
+              ><span>City</span><span>SOCKS address</span><span />
+            </div>
+            <div
+              v-for="(r, i) in importing.rows"
+              :key="r.file + i"
+              class="line"
+              :class="{ skipped: r.error }"
+            >
+              <code class="file" :title="r.file">{{ r.file }}</code>
+              <span v-if="r.error" class="problem skip-note"
+                ><FileWarning />{{ r.error }}. This file is skipped.</span
+              >
+              <template v-else>
+                <label
+                  ><input
+                    v-model.trim="r.id"
+                    maxlength="48"
+                    :aria-label="'Exit ID for ' + r.file"
+                    :aria-invalid="Boolean(idProblem(r)) || undefined"
+                  /><small class="problem">{{ idProblem(r) }}</small></label
+                >
+                <label
+                  ><Suggest
+                    v-model="r.country"
+                    :options="countryOptions"
+                    placeholder="Search countries"
+                    :label="'Country for ' + r.file"
+                  /><small :class="r.country ? 'source' : 'missing'">{{
+                    source(r, "country")
+                  }}</small></label
+                >
+                <label
+                  ><Suggest
+                    v-model="r.city"
+                    free
+                    :options="cityOptions(r.country)"
+                    placeholder="Search or type a city"
+                    :label="'City for ' + r.file"
+                    @done="fillCountry(r, $event)"
+                  /><small :class="r.city ? 'source' : 'missing'">{{
+                    source(r, "city")
+                  }}</small></label
+                >
+                <label
+                  ><input
+                    v-model.trim="r.socks"
+                    maxlength="255"
+                    placeholder="Automatic"
+                    :aria-label="'SOCKS address for ' + r.file"
+                /></label>
+              </template>
+              <button
+                type="button"
+                class="plain"
+                :aria-label="'Leave out ' + r.file"
+                @click="dropRow(i)"
+              >
+                <X />
+              </button>
+            </div>
+          </div>
+          <div class="alert">
+            <Info />Each exit gets a free loopback port unless you set one.
+            Other exits keep running. New ones route once their health checks
+            pass.
+          </div>
+          <div class="flex">
+            <small v-if="exits.length + importable.length > 128" class="problem"
+              >The pool holds at most 128 exits.</small
+            >
+            <button
+              type="button"
+              class="right"
+              :disabled="checking"
+              @click="importing = null"
+            >
+              Cancel
+            </button>
+            <button class="primary" :disabled="checking || importBlocked">
+              Import {{ importable.length }}
+              {{ importable.length === 1 ? "exit" : "exits" }}
+            </button>
+          </div>
+        </form>
+      </div>
+      <div class="alert error" v-if="error && !importing" role="alert">
+        {{ error }}
+      </div>
       <div class="title">
         <div>
           <h1>
@@ -684,6 +1034,20 @@ async function copy() {
           <RefreshCw :class="{ spin: checking }" />{{
             checking ? "Checking…" : "Check all exits"
           }}
+        </button>
+        <button
+          v-if="
+            page === 'Exits' &&
+            snapshot.web_exits &&
+            snapshot.wireproxy &&
+            exits.length &&
+            !editor
+          "
+          class="import"
+          :disabled="checking || !canImport"
+          @click="picker.click()"
+        >
+          <Upload /> Import profiles
         </button>
         <button
           v-if="
@@ -817,13 +1181,26 @@ async function copy() {
           Add your first exit to start routing connections. Until an exit passes
           its health checks, the gateway refuses new streams.
         </p>
-        <button
-          class="primary"
-          :disabled="checking || changes.length > 0"
-          @click="editExit('add')"
-        >
-          <Plus /> Add exit
-        </button>
+        <div class="flex">
+          <button
+            class="primary"
+            :disabled="checking || changes.length > 0"
+            @click="editExit('add')"
+          >
+            <Plus /> Add exit
+          </button>
+          <button
+            v-if="snapshot.wireproxy"
+            :disabled="checking || !canImport"
+            @click="picker.click()"
+          >
+            <Upload /> Import profiles
+          </button>
+        </div>
+        <p v-if="snapshot.wireproxy" class="drop-note">
+          Or drop WireGuard <code>.conf</code> files, or a provider's
+          <code>.zip</code>, anywhere on this page.
+        </p>
       </section>
       <div
         v-if="exits.length && status !== 'Healthy' && page === 'Overview'"
@@ -988,7 +1365,7 @@ async function copy() {
           </div>
           <button class="row plain" v-for="[e, i] in shown" @click="inspect(i)">
             <span class="identity"
-              ><b :class="'flag ' + e.cc" /><span
+              ><b :class="'flag ' + e.cc" :data-cc="e.cc" /><span
                 ><code>{{ e.id }}</code
                 ><small>{{ e.city }}</small></span
               ></span
@@ -1209,7 +1586,7 @@ async function copy() {
                 notice = '';
               "
             >
-              <b :class="'flag ' + e.cc" /><span
+              <b :class="'flag ' + e.cc" :data-cc="e.cc" /><span
                 ><code>{{ e.id }}</code
                 ><small>{{ e.city }}</small
                 ><small v-if="snapshot.web_exits" class="exit-source">{{
@@ -1223,8 +1600,71 @@ async function copy() {
           <div>
             <section class="panel padded">
               <div class="flex">
-                <b :class="'flag big ' + focus.cc" />
-                <h2>{{ focus.city || focus.id }}</h2>
+                <span
+                  class="place"
+                  v-if="snapshot.web_exits && focus.web_socks"
+                  @keydown.esc="placing = null"
+                >
+                  <button
+                    class="plain"
+                    aria-label="Change country"
+                    :disabled="checking || changes.length > 0"
+                    @click="place('country')"
+                  >
+                    <b :class="'flag big ' + focus.cc" :data-cc="focus.cc" />
+                  </button>
+                  <span class="where">
+                    <button
+                      class="plain city"
+                      :class="{ unset: !focus.city }"
+                      aria-label="Change city"
+                      :disabled="checking || changes.length > 0"
+                      @click="place('city')"
+                    >
+                      {{ focus.city || "Set city" }}
+                    </button>
+                    <button
+                      class="plain country"
+                      :class="{ unset: !countryName(focus.cc) }"
+                      aria-label="Change country"
+                      :disabled="checking || changes.length > 0"
+                      @click="place('country')"
+                    >
+                      {{ countryName(focus.cc) || "Set country" }}
+                    </button>
+                  </span>
+                  <span class="pop place-pop" v-if="placing">
+                    <Suggest
+                      v-if="placing.field === 'country'"
+                      v-model="placing.value"
+                      autofocus
+                      :options="countryOptions"
+                      placeholder="Search countries"
+                      label="Country"
+                      @done="setPlace"
+                      @cancel="placing = null"
+                    />
+                    <Suggest
+                      v-else
+                      v-model="placing.value"
+                      autofocus
+                      free
+                      :options="cityOptions(focus.cc)"
+                      placeholder="Search or type a city"
+                      label="City"
+                      @done="setPlace"
+                      @cancel="placing = null"
+                    />
+                    <small
+                      ><kbd>↵</kbd> save · <kbd>Esc</kbd> cancel · empty
+                      clears</small
+                    >
+                  </span>
+                </span>
+                <template v-else>
+                  <b :class="'flag big ' + focus.cc" :data-cc="focus.cc" />
+                  <h2>{{ focus.city || focus.id }}</h2>
+                </template>
                 <code>{{ focus.id }}</code><span
                   class="badge right"
                   :class="state(focus)"
@@ -1622,6 +2062,7 @@ async function copy() {
                   </button>
                   <code v-else>{{ j + 1 }}</code><b
                     :class="'flag ' + e.cc"
+                    :data-cc="e.cc"
                   /><span class="who"
                     ><code>{{ e.id }}</code
                     ><small v-if="large">{{ e.city }}</small></span
@@ -1819,5 +2260,14 @@ async function copy() {
         </div>
       </template>
     </main>
+    <!-- Last, so it never shifts the order of the visible inputs. -->
+    <input
+      ref="picker"
+      type="file"
+      multiple
+      accept=".conf,.zip"
+      hidden
+      @change="choose"
+    />
   </template>
 </template>

@@ -268,6 +268,7 @@ pub fn validate_wg(path: &Path) -> Result<String> {
     );
     let data = read(path, true)?;
     let (mut section, mut key, mut dns, mut full, mut peers) = ("", None, false, false, 0);
+    let mut peer = String::new();
     for raw in data.lines() {
         let line = raw.split('#').next().unwrap().trim();
         if line.is_empty() {
@@ -299,8 +300,9 @@ pub fn validate_wg(path: &Path) -> Result<String> {
                     .split(',')
                     .all(|addr| addr.trim().parse::<std::net::IpAddr>().is_ok())
             }
+            ("[Peer]", "PublicKey") => peer = v.to_owned(),
             ("[Interface]", "Address" | "MTU" | "ListenPort")
-            | ("[Peer]", "PublicKey" | "Endpoint" | "PresharedKey" | "PersistentKeepalive") => (),
+            | ("[Peer]", "Endpoint" | "PresharedKey" | "PersistentKeepalive") => (),
             ("[Peer]", "AllowedIPs") => {
                 full = v
                     .split(',')
@@ -313,7 +315,10 @@ pub fn validate_wg(path: &Path) -> Result<String> {
         dns && full && peers == 1,
         "require tunnel DNS, a default route and one peer per managed exit"
     );
-    key.context("private key missing")
+    // Providers such as Mullvad reuse one device key for every server. Only the
+    // same key towards the same peer is a duplicate tunnel.
+    let key = key.context("private key missing")?;
+    Ok(format!("{key}\0{peer}"))
 }
 impl Settings {
     pub fn load(path: &Path) -> Result<Self> {
