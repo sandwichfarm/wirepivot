@@ -85,12 +85,26 @@ With a long drain, switching an exit to another server is seamless, whether the 
 
 Each run also opens a session while the old tunnel is standing in, keeps it open past the switch, closes it, and then reads the exit's open-session count. A first version leaked: the count stayed at 1, and it feeds the per-exit session limit. The fix keeps the standby reference after the replacement is ready, so the closing session is still found. The count now returns to 0.
 
+### Repeated and in the test suite
+
+- **Repeats:** `swap` and `swap-same-key` with a 600 s drain, 5 runs each, 10 in all. Every run had no failed request on the open stream, no failed new session, and the open-session count back at 0. The switch to the new tunnel came 3.0 to 3.4 s after the edit.
+- **Live suite:** `tests/tunnels.py` now checks this in both directions (a to b, then back), with the suite's 1 s drain and a pool with one routable exit. While each switch is under way, every new session (one every 0.1 s) connects, the old tunnel serves at least one of them, and the held session keeps echoing on the old exit. Afterwards the count returns to 0.
+- **Against main:** the same suite fails at that check, because the gateway refuses a new session during the switch (SOCKS reply `05 01`).
+- **Coverage:** `scripts/coverage.sh` passes at 100% of lines and functions with the prototype, as do `cargo test`, `cargo fmt --check` and clippy.
+
+### What "seamless" covers here
+
+- **Seamless:** replacing an exit's tunnel with one of a different identity. Nothing is cut until the replacement is ready. Open sessions are cut only when the operator's drain window ends, so a long drain means they are never cut by the edit.
+- **Not seamless, and can't be:**
+  - **Scheduled lifetime:** it exists to force a TCP reconnect.
+  - **Drain expiry:** it is an explicit cut.
+  - **Replacing a tunnel with the same identity:** the two tunnels can't overlap (section 3).
+
 Caveats:
 
-- Each cell is one run.
 - The lab's servers accept any number of tunnels per key. Whether real providers allow one key on two servers at once, even briefly, is unverified.
 
-The prototype passes `cargo test`, clippy and `tests/tunnels.py`. It has no unit tests of its own, so the 100% Rust coverage gate would fail.
+
 
 ## 5. QUIC survives an exit change
 
@@ -120,7 +134,7 @@ Caveats:
 ## Recommendation
 
 1. **Ship make-before-break for tunnel replacement, after hardening the prototype.**
-   - **Fix:** clear stale standbys when an exit is removed, decide what the admin UI shows while a standby serves, and add tests up to the coverage gate.
+   - **Fix:** clear stale standbys when an exit is removed, and decide what the admin UI shows while a standby serves. The coverage gate already passes.
    - **Check:** whether real providers accept one key on two servers during the overlap.
    - **Benefit:** moving an exit to another server, or changing its key, stops interrupting anyone.
 2. **Treat `drain_seconds` as the seamlessness setting, and document it.**

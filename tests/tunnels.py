@@ -626,6 +626,28 @@ wg_config="{client}"
     held_reader.close()
     ready(1)
     assert once() == b"a"
+    # Moving the only exit's profile to another server is make-before-break:
+    # the old tunnel keeps its open session and takes every new one until the
+    # new tunnel is ready, then drains. No session fails to connect meanwhile.
+    launch(WP, "-s", "-c", str(tmp / "b-peer.conf"))
+    for old, new, profile in ((b"a", b"b", (tmp / "b.conf").read_text()),
+                              (b"b", b"a", managed["secret"])):
+        held, held_reader, label = connect()
+        assert label == old
+        edit("edit", exit=dict(managed, secret=profile))
+        seen = []
+        while new not in seen:
+            assert len(seen) < 200, seen
+            seen.append(once())
+            held.sendall(b"ping\n")
+            assert held_reader.readline() == old + b"ping\n"
+            time.sleep(0.1)
+        assert set(seen) == {old, new}
+        assert seen.index(new) > 0
+        held.close()
+        held_reader.close()
+        until(lambda: tunnel()["worker"]["count"] == 0)
+        ready(1)
     assert request()["policy"]["order"] == ["external", "tunnel"]
     edit("edit", 422, exit=dict(managed, managed=False))
     # Imports add several profiles in one revision, or none of them.
