@@ -1636,8 +1636,11 @@ fn pools_keep_their_place_across_edits() {
     policy.pools[1].name = "Onion".into();
     policy.rules.clear();
     let workers = p.workers.clone();
-    p.reconfigure(workers, policy);
+    p.reconfigure(workers, policy.clone());
     assert!(p.active().is_empty());
+    policy.pools[1].name = "Hidden".into();
+    p.install(policy);
+    assert_eq!(p.groups[1].name, "Hidden");
 }
 #[tokio::test]
 async fn new_exits_join_a_pool() {
