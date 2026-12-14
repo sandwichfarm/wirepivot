@@ -1313,6 +1313,49 @@ try {
   await mv.getByRole("button", { name: "Check" }).click();
   await showing("5 of 5 devices used");
   assert.ok(await add(2).isDisabled());
+  // A full account points at a key it already has, which needs no slot.
+  await mv.getByRole("button", { name: "use a key you already have" }).click();
+  await showing("The key goes to the gateway once");
+  const ownKey = mv.getByLabel("WireGuard private key");
+  const ownAddress = mv.getByLabel("Tunnel address");
+  const keyFile = mv.locator("input[type=file]");
+  const secretKey = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+  await ownKey.fill("not a key");
+  await ownAddress.fill("10.64.0.9/32");
+  assert.ok(await add(2).isDisabled());
+  await mv.getByRole("button", { name: "Show private key" }).click();
+  await mv.getByRole("button", { name: "Hide private key" }).click();
+  await keyFile.dispatchEvent("change");
+  await keyFile.setInputFiles({
+    name: "empty.conf",
+    mimeType: "text/plain",
+    buffer: Buffer.from("[Interface]\nDNS = 10.64.0.1\n"),
+  });
+  await showing("That file has no PrivateKey and Address.");
+  await ownAddress.fill("10.64.0.9/32");
+  assert.equal(await mv.getByText("That file has no").count(), 0);
+  await keyFile.setInputFiles({
+    name: "empty.conf",
+    mimeType: "text/plain",
+    buffer: Buffer.from("[Interface]\n"),
+  });
+  await showing("That file has no PrivateKey and Address.");
+  await keyFile.setInputFiles({
+    name: "se-sto.conf",
+    mimeType: "text/plain",
+    buffer: Buffer.from(
+      `[Interface]\nPrivateKey = ${secretKey}\nAddress = 10.64.0.9/32,fc00:bbbb:bbbb:bb01::9/128\nDNS = 10.64.0.1\n`,
+    ),
+  });
+  assert.equal(await ownKey.inputValue(), secretKey);
+  assert.equal(await mv.getByText("That file has no").count(), 0);
+  mvError = 400;
+  await add(2).click();
+  await showing("The gateway refused this key.");
+  await ownAddress.focus();
+  await ownKey.focus();
+  await mv.getByLabel("Register a new device").check();
+  await number.focus();
   assert.deepEqual(lastMullvad, { account: "1234567890123456" });
   account = { ...account, devices: ["a"] };
   await number.press("Enter");
@@ -1356,8 +1399,36 @@ try {
   assert.equal(lastMullvad.from, "de-fra-wg-005");
   assert.equal(lastMullvad.account, undefined);
   await click("Browse Mullvad");
+  await number.fill("1234 5678 9012 3456");
+  account = { ...account, devices: ["a", "b", "c", "d", "e"] };
+  await number.press("Enter");
+  await mv.getByRole("button", { name: "reuse an exit's key" }).click();
+  assert.equal(
+    await mv
+      .getByLabel("Reuse the key of an existing Mullvad exit")
+      .isChecked(),
+    true,
+  );
   await number.focus();
   await mv.getByLabel("Exit whose key to reuse").focus();
+  // A key the account already has adds exits without a new device.
+  await mv.getByLabel("Search relays").fill("");
+  await row("se-sto-wg-001").click();
+  await mv.getByLabel("WireGuard private key").fill(secretKey);
+  await mv.getByLabel("Tunnel address").fill(" 10.64.0.9/32 ");
+  await add(1).click();
+  await visible("Added 1 Mullvad exit.");
+  assert.deepEqual(
+    [
+      lastMullvad.key,
+      lastMullvad.address,
+      lastMullvad.account,
+      lastMullvad.from,
+    ],
+    [secretKey, " 10.64.0.9/32 ", undefined, undefined],
+  );
+  await click("Browse Mullvad");
+  assert.equal(await mv.getByLabel("WireGuard private key").inputValue(), "");
   await page.keyboard.press("Escape");
   assert.equal(await mv.count(), 0);
   await click("Browse Mullvad");

@@ -167,3 +167,31 @@ export function paidUntil(iso, now = Date.now()) {
   const days = Math.floor((t - now) / 86400000);
   return "Paid until " + date + " (" + days + (days === 1 ? " day)" : " days)");
 }
+
+// A key from a device the account already has: a WireGuard private key and
+// its tunnel address, as Mullvad's config files carry them. The gateway checks
+// both again before writing a profile.
+const KEY = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+const V4 = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
+const V6 = /^[0-9a-f:]+\/\d{1,3}$/i;
+export function ownKey(key, address) {
+  const parts = address.split(",").map((p) => p.trim());
+  return (
+    KEY.test(key.trim()) &&
+    parts.every((p) => V4.test(p) || V6.test(p)) &&
+    parts.some((p) => V4.test(p))
+  );
+}
+
+// The first PrivateKey and Address of a config file. Other lines are ignored.
+export function readKey(text) {
+  const found = { key: "", address: "" };
+  for (const raw of text.split(/\r?\n/)) {
+    const [name, ...value] = raw.split("#")[0].split("=");
+    const field = { privatekey: "key", address: "address" }[
+      name.trim().toLowerCase()
+    ];
+    if (field && !found[field]) found[field] = value.join("=").trim();
+  }
+  return found;
+}

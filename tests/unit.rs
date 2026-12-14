@@ -1957,12 +1957,27 @@ fn mullvad_profiles_reuse_one_device_key() {
     assert!(device.profile("short", "192.0.2.7").is_err());
     assert!(device.profile(&peer, "2001:db8::1").is_err());
     let again = Device::from_profile(&text).unwrap();
-    assert_eq!((again.key, again.address), (secret, device.address));
+    assert_eq!((again.key, again.address), (secret.clone(), device.address));
     // Only profiles that resolve through Mullvad's DNS count as Mullvad devices.
     assert!(Device::from_profile(&text.replace("10.64.0.1", "10.88.0.1")).is_none());
     assert!(Device::from_profile(&text.replace("Address", "# Address")).is_none());
     assert!(Device::from_profile("[Peer]\nDNS = 10.64.0.1").is_none());
     assert!(Device::from_profile(&text.replace("DNS", "MTU = 1280\nDNS")).is_some());
+    // A key typed into the console: tidied, and nothing that could add a line.
+    let own = Device::given(&secret, " 10.64.0.9/32 , fc00:bbbb:bbbb:bb01::9/128").unwrap();
+    assert_eq!(own.address, "10.64.0.9/32,fc00:bbbb:bbbb:bb01::9/128");
+    assert!(Device::given(&secret, "10.64.0.9/32").is_some());
+    for (key, address) in [
+        ("short", "10.64.0.9/32"),
+        (&*format!("{secret}\nDNS = 1.1.1.1"), "10.64.0.9/32"),
+        (&*secret, "fc00:bbbb:bbbb:bb01::9/128"),
+        (&*secret, "10.64.0.9"),
+        (&*secret, "10.64.0.9/32\nDNS = 1.1.1.1"),
+        (&*secret, "10.64.0.9/32,"),
+        (&*secret, ""),
+    ] {
+        assert!(Device::given(key, address).is_none(), "{address}");
+    }
 }
 
 #[test]

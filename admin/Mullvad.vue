@@ -15,6 +15,8 @@ import {
   picks,
   devices,
   paidUntil,
+  ownKey,
+  readKey,
 } from "./mullvad.js";
 import {
   X,
@@ -29,6 +31,7 @@ import {
   KeyRound,
   CheckCircle2,
   AlertTriangle,
+  FileUp,
 } from "lucide-vue-next";
 
 const common = {
@@ -40,7 +43,10 @@ const common = {
   422: "The gateway refused these exits. An exit ID may already be taken.",
   429: "Too many requests. Wait a minute and try again.",
   502: "Mullvad could not be reached. Check the gateway's internet access.",
-  507: "This account has no free device slot. Remove a device at mullvad.net, or reuse the key of an existing Mullvad exit.",
+  507: "This account has no free device slot. Remove a device at mullvad.net, or use a key you already have.",
+};
+const keyed = {
+  400: "The gateway refused this key. Check the private key and address.",
 };
 export default {
   components: {
@@ -57,6 +63,7 @@ export default {
     KeyRound,
     CheckCircle2,
     AlertTriangle,
+    FileUp,
   },
   props: {
     token: { type: String, required: true },
@@ -81,6 +88,12 @@ export default {
     const account = ref(""),
       reveal = ref(false),
       info = ref(null);
+    // A key from a device the account already has. Also in memory only.
+    const privateKey = ref(""),
+      address = ref(""),
+      showKey = ref(false),
+      keyFile = ref(null),
+      keyNote = ref("");
 
     async function call(path, body) {
       const r = await fetch("/api/mullvad/" + path, {
@@ -92,7 +105,8 @@ export default {
         body: body && JSON.stringify(body),
       });
       if (r.ok) return r.json();
-      throw Error(common[r.status] || "Request failed. Check the gateway.");
+      const messages = mode.value === "key" ? { ...common, ...keyed } : common;
+      throw Error(messages[r.status] || "Request failed. Check the gateway.");
     }
     async function run(task) {
       error.value = "";
@@ -221,12 +235,29 @@ export default {
     function typed() {
       info.value = null;
     }
+    // A full account still has its devices. Point at a key that needs no slot.
+    const alternative = computed(() => (groups.length ? "reuse" : "key"));
+    async function loadKey(event) {
+      const file = event.target.files[0];
+      event.target.value = "";
+      if (!file) return;
+      const found = readKey(await file.text());
+      mode.value = "key";
+      privateKey.value = found.key;
+      address.value = found.address;
+      keyNote.value =
+        found.key && found.address
+          ? ""
+          : "That file has no PrivateKey and Address. Use a WireGuard config from mullvad.net.";
+    }
+    const keyReady = computed(() => ownKey(privateKey.value, address.value));
     const blocked = computed(
       () =>
         busy.value ||
         !picked.value.length ||
         picked.value.length > props.room ||
-        (mode.value === "new" && (!digits.value || full.value)),
+        (mode.value === "new" && (!digits.value || full.value)) ||
+        (mode.value === "key" && !keyReady.value),
     );
     const add = () =>
       run(async () => {
@@ -235,9 +266,13 @@ export default {
           exits: picks(relays.value, new Set(picked.value)),
         };
         if (mode.value === "reuse") body.from = from.value;
-        else body.account = digits.value;
+        else if (mode.value === "key") {
+          body.key = privateKey.value.trim();
+          body.address = address.value;
+        } else body.account = digits.value;
         const result = await call("import", body);
         account.value = "";
+        privateKey.value = "";
         emit("imported", {
           count: body.exits.length,
           first: body.exits[0].id,
@@ -281,6 +316,14 @@ export default {
       full,
       check,
       typed,
+      alternative,
+      privateKey,
+      address,
+      showKey,
+      keyFile,
+      keyNote,
+      loadKey,
+      keyReady,
       blocked,
       add,
       paidUntil,
@@ -348,6 +391,74 @@ export default {
         </div>
         <div class="choice">
           <label
+            ><input type="radio" value="key" v-model="mode" /><span
+              ><b>Use a key you already have</b
+              ><small
+                >A device on your account. Paste its private key and address, or
+                load a WireGuard config from mullvad.net.</small
+              ></span
+            ></label
+          >
+          <span class="own">
+            <span class="account">
+              <input
+                v-model="privateKey"
+                class="secret"
+                :class="{ shown: showKey }"
+                type="text"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                data-1p-ignore
+                data-lpignore="true"
+                data-bwignore
+                data-form-type="other"
+                maxlength="64"
+                placeholder="Private key"
+                aria-label="WireGuard private key"
+                @focus="mode = 'key'"
+                @input="keyNote = ''"
+              />
+              <button
+                type="button"
+                class="plain"
+                :aria-label="showKey ? 'Hide private key' : 'Show private key'"
+                @click="showKey = !showKey"
+              >
+                <EyeOff v-if="showKey" /><Eye v-else />
+              </button>
+              <button type="button" @click="keyFile.click()">
+                <FileUp /> Load config
+              </button>
+              <input
+                ref="keyFile"
+                type="file"
+                accept=".conf,text/plain"
+                hidden
+                aria-label="WireGuard config file"
+                @change="loadKey"
+              />
+            </span>
+            <span class="account">
+              <input
+                v-model="address"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="120"
+                placeholder="Address, e.g. 10.64.12.34/32,fc00:…/128"
+                aria-label="Tunnel address"
+                @focus="mode = 'key'"
+                @input="keyNote = ''"
+              />
+            </span>
+            <small v-if="keyNote" class="problem" role="alert">{{
+              keyNote
+            }}</small>
+          </span>
+        </div>
+        <div class="choice">
+          <label
             ><input type="radio" value="new" v-model="mode" /><span
               ><b>Register a new device</b
               ><small>Uses one of the account's device slots.</small></span
@@ -394,13 +505,30 @@ export default {
           class="account-info"
           :class="{ problem: full }"
         >
-          <AlertTriangle v-if="full" /><CheckCircle2 v-else />
-          {{ paidUntil(info.expiry) }} · {{ info.devices.length }} of
-          {{ info.max_devices }} devices used<template v-if="full"
-            >. Remove one at mullvad.net, or reuse an exit's key.</template
+          <AlertTriangle v-if="full" /><CheckCircle2 v-else /><span
+            >{{ paidUntil(info.expiry) }} · {{ info.devices.length }} of
+            {{ info.max_devices }} devices used<template v-if="full"
+              >. Remove one at mullvad.net, or
+              <button
+                type="button"
+                class="plain link"
+                @click="mode = alternative"
+              >
+                {{
+                  alternative === "reuse"
+                    ? "reuse an exit's key"
+                    : "use a key you already have"
+                }}</button>.</template
+            ></span
           >
         </p>
-        <p class="privacy">
+        <p v-if="mode === 'key'" class="privacy">
+          <Lock />The key goes to the gateway once and is saved in each new
+          exit's profile, like an imported profile. It is never sent back to the
+          browser. The exits only connect if the key belongs to a device on your
+          account.
+        </p>
+        <p v-else class="privacy">
           <Lock />The account number stays in this dialog's memory and is
           forgotten when it closes. The gateway passes it to Mullvad and never
           saves or logs it.
