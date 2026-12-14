@@ -64,6 +64,9 @@ page.on("console", (m) => {
 });
 const click = (name) => page.getByRole("button", { name, exact: true }).click();
 const visible = (text) => page.getByText(text).first().waitFor();
+// Inner tabs of the selected pool, picked by their label.
+const tab = (name) =>
+  page.locator(".pool-tabs button", { hasText: name }).click();
 const fill = (i, value) => page.locator("input").nth(i).fill(String(value));
 // Drops files built in the page, as a file manager would.
 const dropFiles = (files, type = "drop") =>
@@ -322,6 +325,7 @@ try {
   await visible("fra-02 resumed");
   await click("Overview");
   await page.locator(".policyLink").click();
+  await tab("Exits");
   const enable = (id) =>
     page.getByRole("switch", { name: "Enable " + id }).click();
   for (const id of ["fra-02", "hel-03", "lon-04"]) await enable(id);
@@ -329,6 +333,7 @@ try {
   await enable("ams-01");
   await visible("Enable at least one");
   await click("Discard");
+  await tab("Rotation");
   const policy = (i) => page.locator(".choices > button").nth(i).click();
   const range = async (min, max) => {
     await page.getByLabel("Shortest", { exact: true }).fill(min);
@@ -356,11 +361,15 @@ try {
   await policy(1);
   await page.getByRole("switch", { name: "Rotate on a schedule" }).click();
   await range("10m", "1d1h1m5s");
+  await tab("Exits");
   await click("Move fra-02 up");
   await page.getByRole("switch", { name: "Enable lon-04" }).click();
+  await tab("Warm pool");
   await page.getByLabel("Max warm exits").fill("2");
   await page.getByRole("switch", { name: "Replace degraded exits" }).click();
+  await tab("Exits");
   await visible("Cold standby");
+  await click("Configuration");
   await click("Health & limits");
   await fill(0, 0);
   await visible("positive whole");
@@ -426,7 +435,8 @@ try {
   await visible("when no healthy exit is left");
   await page.locator(".side").nth(6).click();
   await visible("Cold standby");
-  await click("Configuration");
+  await click("Pools");
+  await tab("Exits");
   await visible("11 exits · 5 warm");
   await click("Cold 6");
   await visible("paris-01");
@@ -477,7 +487,6 @@ try {
     exact: true,
   });
   const defaultRoute = page.getByLabel("Default route", { exact: true });
-  await click("Configuration");
   await click("Rules");
   await visible("Group exits into pools");
   await page.locator(".rule.def", { hasText: "Round robin" }).waitFor();
@@ -515,6 +524,7 @@ try {
   await click("Create a pool");
   await poolName.press("Escape");
   await visible("4 exits · Round robin");
+  await tab("Exits");
   await click("New pool");
   await poolName.fill("New pool");
   await visible("Another pool has this name");
@@ -535,11 +545,15 @@ try {
   await side("Tor");
   await page.getByLabel("Move an exit here").selectOption("2");
   await visible("hel-03");
+  await tab("Rotation");
   await policy(1);
   await page.getByRole("switch", { name: "Rotate on a schedule" }).click();
   await range("5m", "20m");
+  await tab("Warm pool");
   await page.getByLabel("Max warm exits").fill("1");
+  await tab("Exits");
   await visible("Cold standby");
+  await tab("Health checks");
   await chip("Health check targets", "check.example.org:443");
   await page.getByLabel("Probe timeout").fill("9");
   await visible("Tor: The probe timeout must be shorter");
@@ -636,7 +650,6 @@ try {
   await visible("Unused");
   await visible("Active");
   // Hits belong to applied rules. An edited rule shows none.
-  await click("Configuration");
   await click("Rules");
   await page.locator(".hits", { hasText: "20" }).waitFor();
   await click("Edit Pinned");
@@ -646,8 +659,11 @@ try {
   await page.locator(".hits", { hasText: "—" }).waitFor();
   await click("Pools");
   await side("Tor exits");
+  await tab("Exits");
   await visible("Active");
+  await tab("Rotation");
   await policy(2);
+  await tab("Exits");
   await page.getByLabel("Move hel-03 to another pool").selectOption("0");
   await side("Spare");
   await deleteButton.click();
@@ -675,6 +691,9 @@ try {
   await deleteButton.click();
   await deleteButton.click();
   await visible("All exits");
+  await tab("Health checks");
+  await click("Edit them under Health & limits");
+  await visible("Tunnel health");
   await click("Review changes");
   await visible("Removed pool Clearnet");
   await visible("Default routeClearnetAll exits");

@@ -54,11 +54,14 @@ import {
   Server,
   CornerDownRight,
   Globe,
+  Route,
 } from "lucide-vue-next";
 const page = ref("Overview");
 const tabs = [
   ["Overview", LayoutDashboard],
   ["Exits", Network],
+  ["Pools", Layers],
+  ["Rules", Route],
   ["Configuration", SlidersHorizontal],
   ["Activity", ScrollText],
 ];
@@ -142,8 +145,14 @@ const draft = ref(null),
   rev = ref(0),
   saved = ref(null),
   notice = ref(""),
-  section = ref("Pools");
+  section = ref("Health & limits");
 const live = computed(() => saved.value);
+// Pools, Rules and Configuration share one draft and its save bar.
+const drafting = computed(() =>
+  ["Pools", "Rules", "Configuration"].includes(page.value),
+);
+// The Configuration section in view, or none on the Pools and Rules pages.
+const config = computed(() => page.value === "Configuration" && section.value);
 const selected = ref(0),
   filter = ref("All"),
   range = ref("1h");
@@ -560,7 +569,8 @@ function signOut() {
   selected.value = 0;
   rev.value = 0;
   page.value = "Overview";
-  section.value = "Pools";
+  section.value = "Health & limits";
+  poolTab.value = "Rotation";
 }
 async function request(path, data) {
   const r = await fetch("/api/" + path, {
@@ -667,7 +677,10 @@ function inspect(i) {
   go("Exits");
 }
 function configure() {
-  section.value = "Pools";
+  go("Pools");
+}
+function gatewayHealth() {
+  section.value = "Health & limits";
   go("Configuration");
 }
 async function probe(list) {
@@ -819,7 +832,8 @@ const changes = computed(() => {
   return out;
 });
 // The pool being edited, or the gateway itself when there are no pools.
-const poolSel = ref(0);
+const poolSel = ref(0),
+  poolTab = ref("Rotation");
 const pi = computed(() =>
   draft.value.pools.length
     ? Math.min(poolSel.value, draft.value.pools.length - 1)
@@ -912,7 +926,7 @@ function newPool() {
   });
   if (d.pools.length === 1) d.route = { pool: name };
   poolSel.value = d.pools.length - 1;
-  section.value = "Pools";
+  if (page.value !== "Pools") go("Pools");
   renaming.value = { value: name };
 }
 const renaming = ref(null);
@@ -1062,14 +1076,14 @@ function choosePolicy(i) {
 function reset() {
   draft.value = clone(live.value);
   ruleEdit.value = renaming.value = null;
-  section.value = "Pools";
+  section.value = "Health & limits";
   notice.value = "";
 }
 async function save() {
   const old = clone(live.value);
   if (await sync("policy", pack())) {
     previous.value = old;
-    section.value = "Pools";
+    section.value = "Health & limits";
     go("Overview");
     notice.value =
       "Revision " + rev.value + " applied. Open streams kept their exits.";
@@ -1082,7 +1096,7 @@ function rollback() {
 }
 function review() {
   section.value = "Review";
-  window.scrollTo(0, 0);
+  go("Configuration");
 }
 function switchSection(s) {
   section.value = s;
@@ -1175,7 +1189,13 @@ async function copy() {
             :class="{ on: page === title }"
             @click="go(title)"
           >
-            <component :is="icon" />{{ title }}
+            <component :is="icon" />{{ title
+            }}<span
+              v-if="title === 'Configuration' && changes.length"
+              class="num"
+              aria-hidden="true"
+              >{{ changes.length }}</span
+            >
           </button>
         </nav>
         <span class="right badge" :class="status"><i />{{ status }}</span>
@@ -1369,9 +1389,13 @@ async function copy() {
                 ? snapshot.web_exits
                   ? "Manage workers and inspect their health checks."
                   : "Exit definitions are managed at startup. Web editing is disabled."
-                : page === "Configuration"
-                  ? "Changes apply to new connections. Existing streams keep their exit."
-                  : "Recent health checks, routing decisions and configuration changes."
+                : page === "Pools"
+                  ? "Group exits and choose how each group rotates, warms up and checks its health."
+                  : page === "Rules"
+                    ? "Send each destination to a pool, a single exit or nowhere. The first matching rule wins."
+                    : page === "Configuration"
+                      ? "Changes apply to new connections. Existing streams keep their exit."
+                      : "Recent health checks, routing decisions and configuration changes."
             }}
           </p>
         </div>
@@ -1422,9 +1446,7 @@ async function copy() {
         >
           <Plus /> Add exit
         </button>
-        <code v-if="page === 'Configuration'" class="sub"
-          >Revision {{ rev }}</code
-        >
+        <code v-if="drafting" class="sub">Revision {{ rev }}</code>
       </div>
       <form
         v-if="endpointDraft"
@@ -2253,11 +2275,11 @@ async function copy() {
           </div>
         </div>
       </template>
-      <template v-if="page === 'Configuration'">
-        <div class="sections">
+      <template v-if="drafting">
+        <div class="sections" v-if="page === 'Configuration'">
           <button
             class="plain"
-            v-for="s in ['Pools', 'Rules', 'Health & limits', 'Review']"
+            v-for="s in ['Health & limits', 'Review']"
             :aria-pressed="section === s"
             @click="switchSection(s)"
           >
@@ -2267,7 +2289,7 @@ async function copy() {
             }}</span>
           </button>
         </div>
-        <div class="split pools" v-if="section === 'Pools'">
+        <div class="split pools" v-if="page === 'Pools'">
           <aside class="panel">
             <div class="heading">
               <h2>Pools</h2>
@@ -2309,58 +2331,77 @@ async function copy() {
               <button @click="newPool"><Plus /> New pool</button>
             </div>
           </aside>
-          <div>
-            <section class="panel padded">
-              <div class="flex pool-head" v-if="pi >= 0">
-                <span class="ic"><Layers /></span>
-                <form
-                  v-if="renaming"
-                  class="flex rename"
-                  @submit.prevent="rename"
+          <section class="panel pool-panel">
+            <div class="flex pool-head padded">
+              <span class="ic"><Layers /></span>
+              <h2 v-if="pi < 0">All exits</h2>
+              <form
+                v-else-if="renaming"
+                class="flex rename"
+                @submit.prevent="rename"
+              >
+                <input
+                  v-model="renaming.value"
+                  aria-label="Pool name"
+                  maxlength="32"
+                  v-focus
+                  @keydown.esc="renaming = null"
+                /><button
+                  class="primary"
+                  :disabled="!renaming.value.trim() || nameTaken"
                 >
-                  <input
-                    v-model="renaming.value"
-                    aria-label="Pool name"
-                    maxlength="32"
-                    v-focus
-                    @keydown.esc="renaming = null"
-                  /><button
-                    class="primary"
-                    :disabled="!renaming.value.trim() || nameTaken"
-                  >
-                    Save name
-                  </button>
-                  <small class="taken" v-if="nameTaken"
-                    >Another pool has this name</small
-                  >
-                </form>
-                <template v-else>
-                  <h2>{{ cur.name }}</h2>
-                  <span class="tag" v-for="u in usedBy(draft, cur.name)">{{
-                    u
-                  }}</span>
-                  <button
-                    class="plain link right"
-                    @click="renaming = { value: cur.name }"
-                  >
-                    <Pencil />Rename
-                  </button>
-                  <button
-                    class="plain remove-exit"
-                    :disabled="!canDelete"
-                    :title="
-                      canDelete
-                        ? ''
-                        : 'Move its exits out and remove the rules that use it first'
-                    "
-                    @click="deletePool"
-                  >
-                    <Trash2 />Delete
-                  </button>
-                </template>
-              </div>
-              <h2 v-else>All exits</h2>
-              <h3>Rotation strategy</h3>
+                  Save name
+                </button>
+                <small class="taken" v-if="nameTaken"
+                  >Another pool has this name</small
+                >
+              </form>
+              <template v-else>
+                <h2>{{ cur.name }}</h2>
+                <span class="tag" v-for="u in usedBy(draft, cur.name)">{{
+                  u
+                }}</span>
+                <button
+                  class="plain link right"
+                  @click="renaming = { value: cur.name }"
+                >
+                  <Pencil />Rename
+                </button>
+                <button
+                  class="plain remove-exit"
+                  :disabled="!canDelete"
+                  :title="
+                    canDelete
+                      ? ''
+                      : 'Move its exits out and remove the rules that use it first'
+                  "
+                  @click="deletePool"
+                >
+                  <Trash2 />Delete
+                </button>
+              </template>
+            </div>
+            <div class="sections pool-tabs">
+              <button
+                class="plain"
+                v-for="t in ['Rotation', 'Warm pool', 'Health checks', 'Exits']"
+                :aria-pressed="poolTab === t"
+                @click="poolTab = t"
+              >
+                {{ t
+                }}<span
+                  v-if="
+                    t === 'Exits' ||
+                    (t === 'Health checks' && pi >= 0 && cur.probes.length)
+                  "
+                  class="num"
+                  >{{
+                    t === "Exits" ? cur.order.length : cur.probes.length
+                  }}</span
+                >
+              </button>
+            </div>
+            <div class="padded pool-body" v-if="poolTab === 'Rotation'">
               <p>
                 How should new connections be spread across warm exits{{
                   pi >= 0 ? " in this pool" : ""
@@ -2439,13 +2480,8 @@ async function copy() {
                   </div>
                 </template>
               </div>
-              <div class="hint" v-if="large">
-                <Info />Lists with more than {{ LARGE }} exits have a filter,
-                move to top and bottom, and a position you can type.
-              </div>
-            </section>
-            <section class="panel padded">
-              <h2>Warm pool</h2>
+            </div>
+            <div class="padded pool-body" v-if="poolTab === 'Warm pool'">
               <p>
                 Load many exits but keep only some tunnels running. Cold exits
                 use no worker and send no probes.
@@ -2538,9 +2574,23 @@ async function copy() {
                 <Info />If no cold exit is left, a failed exit stays warm and
                 recovers in place. Set 0 to keep every exit warm.
               </div>
-            </section>
-            <section class="panel padded" v-if="pi >= 0">
-              <h2>Health checks</h2>
+            </div>
+            <div
+              class="padded pool-body"
+              v-if="poolTab === 'Health checks' && pi < 0"
+            >
+              <p>
+                Without pools, every exit uses the gateway's tunnel health
+                checks and probe targets.
+              </p>
+              <button class="plain link" @click="gatewayHealth">
+                Edit them under Health &amp; limits<ArrowRight />
+              </button>
+            </div>
+            <div
+              class="padded pool-body"
+              v-if="poolTab === 'Health checks' && pi >= 0"
+            >
               <p>
                 Probe each exit in this pool through its tunnel. Leave targets
                 empty to use the gateway's probes.
@@ -2571,11 +2621,10 @@ async function copy() {
                   ></label
                 >
               </div>
-            </section>
-            <section class="panel padded order-panel">
-              <div class="flex">
-                <h2>{{ pi >= 0 ? "Exits in this pool" : "Exit order" }}</h2>
-                <span class="right sub" v-if="large"
+            </div>
+            <div class="padded pool-body" v-if="poolTab === 'Exits'">
+              <div class="flex" v-if="large">
+                <span class="sub"
                   >{{ cur.order.length }} exits · {{ tiers.Warm }} warm</span
                 >
               </div>
@@ -2737,10 +2786,10 @@ async function copy() {
                     : "An exit belongs to one pool. Moving it here takes it out of its current pool."
                 }}
               </div>
-            </section>
-          </div>
+            </div>
+          </section>
         </div>
-        <template v-if="section === 'Rules'">
+        <template v-if="page === 'Rules'">
           <form
             v-if="ruleEdit"
             class="panel padded rule-editor"
@@ -3144,11 +3193,11 @@ async function copy() {
         </template>
         <div
           class="hint"
-          v-if="section === 'Health & limits' && draft.pools.length"
+          v-if="config === 'Health & limits' && draft.pools.length"
         >
           <Info />Each pool has its own tunnel health checks under Pools.
         </div>
-        <div class="config" v-if="section === 'Health & limits'">
+        <div class="config" v-if="config === 'Health & limits'">
           <section
             class="panel padded"
             v-for="set in [
@@ -3187,7 +3236,7 @@ async function copy() {
             </div>
           </section>
         </div>
-        <section class="panel padded" v-if="section === 'Review'">
+        <section class="panel padded" v-if="config === 'Review'">
           <h2>
             {{
               changes.length
@@ -3236,10 +3285,10 @@ async function copy() {
           <button
             class="primary"
             :disabled="!changes.length || !!validation"
-            @click="section === 'Review' ? save() : review()"
+            @click="config === 'Review' ? save() : review()"
           >
             {{
-              section === "Review"
+              config === "Review"
                 ? "Apply revision " + (rev + 1)
                 : "Review changes"
             }}
