@@ -451,7 +451,10 @@ const browsing = ref(false);
 async function added({ count, first, device }) {
   browsing.value = false;
   await sync();
-  selected.value = exits.value.findIndex((e) => e.id === first);
+  selected.value = Math.max(
+    0,
+    exits.value.findIndex((e) => e.id === first),
+  );
   notice.value =
     "Added " +
     count +

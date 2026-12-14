@@ -735,7 +735,7 @@ wg_config="{client}"
     assert mullvad.seen[-1][2] == "Bearer lab-access-token"
     request("mullvad/account", {"account": "1234"}, 400)
     request("mullvad/account", {"account": ACCOUNT, "extra": 1}, 400)
-    request("mullvad/account", {"account": "0000000000000000"}, 422)
+    request("mullvad/account", {"account": "0000000000000000"}, 412)
     picks = [dict(id=r["hostname"], city=r["city_name"], country=r["country_code"],
                   pubkey=r["pubkey"], ipv4=r["ipv4"]) for r in relays]
 
@@ -751,7 +751,8 @@ wg_config="{client}"
     mv_import(422, **{"from": "tunnel"})
     mv_import(422, **{"from": "absent"})
     mv_import(422, account=ACCOUNT, exits=[])
-    assert deleted() == 0
+    mv_import(412, account="0000000000000000")
+    assert deleted() == 0 and not any(m == "POST" and p == "/accounts/v1/devices" for m, p, *_ in mullvad.seen)
     # A device registered for exits that are then refused is removed again.
     mv_import(422, account=ACCOUNT, exits=[dict(picks[0], pubkey="bad")])
     mv_import(422, account=ACCOUNT, exits=[dict(picks[0], id="tunnel")])

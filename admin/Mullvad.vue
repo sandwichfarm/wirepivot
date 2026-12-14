@@ -36,14 +36,12 @@ const common = {
   401: "Invalid token.",
   404: "Mullvad browsing is turned off on this gateway.",
   409: "Exits changed elsewhere. Close this dialog and try again.",
-  422: "Mullvad does not recognise that account number.",
+  412: "Mullvad does not recognise that account number.",
+  422: "The gateway refused these exits. An exit ID may already be taken.",
   429: "Too many requests. Wait a minute and try again.",
   502: "Mullvad could not be reached. Check the gateway's internet access.",
   507: "This account has no free device slot. Remove a device at mullvad.net, or reuse the key of an existing Mullvad exit.",
 };
-const refused =
-  "The gateway refused these exits. An exit ID may already be taken.";
-
 export default {
   components: {
     Suggest,
@@ -94,11 +92,7 @@ export default {
         body: body && JSON.stringify(body),
       });
       if (r.ok) return r.json();
-      throw Error(
-        (path === "import" && r.status === 422 && refused) ||
-          common[r.status] ||
-          "Request failed. Check the gateway.",
-      );
+      throw Error(common[r.status] || "Request failed. Check the gateway.");
     }
     async function run(task) {
       error.value = "";

@@ -124,7 +124,7 @@ impl Mullvad {
             )
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        ensure_ok(&r, 200)?;
+        ensure_ok(&r)?;
         r.body["access_token"]
             .as_str()
             .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
@@ -136,7 +136,7 @@ impl Mullvad {
             .call("GET", path, token, None)
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        ensure_ok(&r, 200)?;
+        ensure_ok(&r)?;
         Ok(r.body)
     }
     /// Active and inactive WireGuard relays, reduced to what the console filters on.
@@ -176,7 +176,7 @@ impl Mullvad {
             )
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        ensure_ok(&r, 201)?;
+        ensure_ok(&r)?;
         let field = |name: &str| r.body[name].as_str().unwrap_or_default().to_owned();
         let (id, v4, v6) = (field("id"), field("ipv4_address"), field("ipv6_address"));
         let simple = |c: char| c.is_ascii_alphanumeric() || c == '-';
@@ -280,12 +280,13 @@ fn parse_head(buf: &[u8]) -> Result<Option<(u16, usize, usize)>> {
     Ok(Some((res.code.unwrap(), length, at)))
 }
 
-fn ensure_ok(r: &Reply, expected: u16) -> std::result::Result<(), StatusCode> {
-    if r.status == expected {
+fn ensure_ok(r: &Reply) -> std::result::Result<(), StatusCode> {
+    if (200..300).contains(&r.status) {
         return Ok(());
     }
     Err(match (r.status, r.body["code"].as_str()) {
-        (_, Some("INVALID_ACCOUNT")) => StatusCode::UNPROCESSABLE_ENTITY,
+        // 422 already means refused exits on this API.
+        (_, Some("INVALID_ACCOUNT")) => StatusCode::PRECONDITION_FAILED,
         // 409 already means a revision conflict on this API.
         (_, Some("MAX_DEVICES_REACHED")) => StatusCode::INSUFFICIENT_STORAGE,
         (429, _) => StatusCode::TOO_MANY_REQUESTS,

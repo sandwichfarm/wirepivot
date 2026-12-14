@@ -824,7 +824,7 @@ try {
   await number.fill("1234 5678 9012 3456");
   await mv.getByRole("button", { name: "Show account number" }).click();
   await mv.getByRole("button", { name: "Hide account number" }).click();
-  mvError = 422;
+  mvError = 412;
   await mv.getByRole("button", { name: "Check" }).click();
   await showing("Mullvad does not recognise that account number.");
   account = {

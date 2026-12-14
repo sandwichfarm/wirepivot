@@ -321,6 +321,11 @@ async fn mullvad_import(
     body: Result<Json<MullvadImport>, axum::extract::rejection::JsonRejection>,
 ) -> Api {
     let Json(data) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Finish even if the browser disconnects, so a registered device is
+    // either used or removed again. Its private key exists nowhere else.
+    tokio::spawn(import_mullvad(app, data)).await.unwrap()
+}
+async fn import_mullvad(app: App, data: MullvadImport) -> Api {
     let api = mullvad_api(&app)?;
     let (device, registered) = match (&data.account, &data.from) {
         (None, Some(from)) => {
@@ -353,12 +358,7 @@ async fn mullvad_import(
         })
         .collect::<Result<Vec<_>>>();
     let result = match exits {
-        Ok(exits) => {
-            let task = app.clone();
-            tokio::spawn(async move { task.edit(data.revision, Edit::Import { exits }).await })
-                .await
-                .unwrap()
-        }
+        Ok(exits) => app.edit(data.revision, Edit::Import { exits }).await,
         Err(_) => Err(StatusCode::UNPROCESSABLE_ENTITY),
     };
     match (result, registered) {
