@@ -64,6 +64,10 @@ pub struct Worker {
     // Unchanged exits keep the same backend, and so their health, across edits.
     #[serde(skip)]
     pub backend: Option<Arc<Backend>>,
+    // The draining tunnel this one replaced. It takes new sessions until this
+    // one passes its checks, so a profile change is make-before-break.
+    #[serde(skip)]
+    pub standby: Option<Arc<Backend>>,
 }
 impl Worker {
     pub fn new(id: String, city: String, country: String, managed: bool) -> Self {
@@ -84,6 +88,7 @@ impl Worker {
             draining: false,
             failures: 0,
             backend: None,
+            standby: None,
         }
     }
 }
@@ -173,7 +178,12 @@ impl Pool {
         self.health(i)
     }
     pub fn routable(&self, i: usize) -> bool {
-        matches!(self.state(i), Health::Ready | Health::Degraded)
+        matches!(self.state(i), Health::Ready | Health::Degraded) || self.standby(i).is_some()
+    }
+    pub fn standby(&self, i: usize) -> Option<&Arc<Backend>> {
+        let w = &self.workers[i];
+        let usable = matches!(self.state(i), Health::Warming | Health::Recovering);
+        w.standby.as_ref().filter(|b| usable && !b.is_cut())
     }
     // Down, or degraded when degraded exits count as failed.
     fn failed(&self, i: usize) -> bool {
@@ -269,6 +279,14 @@ impl Pool {
             }
         }
         let after = self.state(i);
+        if matches!(after, Health::Ready | Health::Degraded) {
+            // The successor is ready, so its predecessor may start to drain.
+            self.workers[i]
+                .standby
+                .take()
+                .iter()
+                .for_each(|b| b.release());
+        }
         if before != after {
             self.event(Some(i), "Health", format!("{after:?} · {reason}"));
             self.rebalance()
@@ -449,6 +467,8 @@ pub struct Lease {
     pub generation: u64,
     pub backend: Option<Arc<Backend>>,
     pub lifetime: Option<Duration>,
+    // Taken from a worker's standby, so it counts against that worker.
+    standby: bool,
     pool: Shared,
 }
 impl Lease {
@@ -457,15 +477,18 @@ impl Lease {
         let index = p.choose(skip)?;
         p.active += 1;
         let lifetime = p.lifetime();
+        let standby = p.standby(index).cloned();
         let w = &mut p.workers[index];
         w.count += 1;
-        let backend = w.backend.clone();
+        let from_standby = standby.is_some();
+        let backend = standby.or_else(|| w.backend.clone());
         backend.iter().for_each(|b| b.enter());
         Some(Self {
             index,
             generation: w.generation,
             backend,
             lifetime,
+            standby: from_standby,
             pool: pool.clone(),
         })
     }
@@ -475,10 +498,13 @@ impl Drop for Lease {
         let mut p = self.pool.lock().unwrap();
         p.active -= 1;
         // A replaced exit's sessions no longer count against its successor.
-        let i = self
-            .backend
-            .as_ref()
-            .map_or(Some(self.index), |b| p.find(b));
+        let i = self.backend.as_ref().map_or(Some(self.index), |b| {
+            p.find(b).or_else(|| {
+                p.workers.iter().position(|w| {
+                    self.standby && w.standby.as_ref().is_some_and(|s| Arc::ptr_eq(s, b))
+                })
+            })
+        });
         if let Some(i) = i {
             p.workers[i].count -= 1
         }

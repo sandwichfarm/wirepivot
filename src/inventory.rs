@@ -181,6 +181,16 @@ impl Plan {
                         country,
                         ..p.workers[i].clone()
                     };
+                } else if let Some(j) = p.workers.iter().position(|o| o.id == w.id && o.managed) {
+                    // A replaced tunnel keeps serving new sessions until its successor is
+                    // ready. One with the same identity cannot overlap, so it just drains.
+                    let identity = |b: Option<&Arc<Backend>>| b.and_then(|b| b.identity.clone());
+                    if p.routable(j)
+                        && identity(p.workers[j].backend.as_ref()) != identity(w.backend.as_ref())
+                    {
+                        w.standby = p.standby(j).or(p.workers[j].backend.as_ref()).cloned();
+                        w.standby.iter().for_each(|b| b.hold());
+                    }
                 }
             }
             p.reconfigure(workers, self.policy);
@@ -196,9 +206,15 @@ impl Plan {
         for b in self.start {
             let pool = service.pool.clone();
             let (runtime, failed) = (self.runtime.clone(), service.failed.clone());
+            // Make before break: wait only for a draining worker this one would
+            // fight, over a WireGuard identity or a SOCKS port.
             let after = retiring
                 .iter()
-                .filter(|o| b.managed() && o.managed())
+                .filter(|o| {
+                    b.managed()
+                        && o.managed()
+                        && (o.identity == b.identity || o.endpoint == b.endpoint)
+                })
                 .cloned()
                 .collect();
             tokio::spawn(b.run(pool, after, runtime, failed));
@@ -270,15 +286,43 @@ impl Inventory {
             let p = inv.service.pool.lock().unwrap();
             p.workers.iter().filter_map(|w| w.backend.clone()).collect()
         });
+        // Workers that hold a port until they stop: the live ones and those still draining.
+        let busy: Vec<Arc<Backend>> = old
+            .iter()
+            .cloned()
+            .chain(previous.into_iter().flat_map(|inv| {
+                let r = inv.service.retiring.lock().unwrap();
+                r.iter()
+                    .filter(|b| !b.is_stopped())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }))
+            .collect();
         let mut workers = Vec::new();
         let mut start = Vec::new();
-        for (i, e) in cfg.exits.iter().enumerate() {
+        for i in 0..cfg.exits.len() {
+            let e = cfg.exits[i].clone();
             let key = Backend::key(&cfg, i)?;
             let same = old.iter().find(|b| b.id == e.id && b.key == key).cloned();
             let backend = match same {
                 Some(b) => b,
                 None => {
+                    // A new tunnel whose port is still draining runs beside it on a
+                    // spare port, unless the drainer has its WireGuard identity.
+                    let identity = e
+                        .wg_config
+                        .as_deref()
+                        .and_then(|p| config::validate_wg(p).ok());
+                    if identity.is_some()
+                        && busy.iter().any(|b| b.endpoint == e.socks)
+                        && !busy.iter().any(|b| b.identity == identity)
+                    {
+                        let spare = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+                        cfg.exits[i].socks = spare.to_string();
+                    }
                     let mut b = Backend::prepare(&cfg, i).await?;
+                    cfg.exits[i].socks = e.socks.clone();
+                    b.key = key;
                     b.keep(files.remove(&e.id));
                     let b = Arc::new(b);
                     start.push(b.clone());
