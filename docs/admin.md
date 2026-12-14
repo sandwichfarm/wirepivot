@@ -78,7 +78,7 @@ To prevent web edits, set `web_exits = false` under `[admin]` or set `WIREPIVOT_
 
 ## Monitor and drain
 
-Overview shows active streams, readiness, throughput and recent checks. The chart samples every five seconds. The pool table shows up to an hour of probe results. Grey bars have no data. Select an exit to run an immediate check, drain it or resume it. A drained exit takes no new streams and goes cold. In a warm pool, the next cold exit takes its place. Open streams get up to `drain_seconds` to finish, then close. The exit then shows **Drained** and stays out of rotation until you resume it or the gateway restarts. The last ready exit cannot be drained.
+Overview shows active streams, readiness, throughput and recent checks. The chart samples every five seconds. The pool table shows up to an hour of probe results. Grey bars have no data. Select an exit to run an immediate check, drain it or resume it. A drained exit takes no new streams and goes cold. In a warm pool, the next cold exit takes its place. Open streams get up to `drain_seconds` to finish, then close. Resuming within that window keeps them if the exit goes warm again, which it does unless the warm pool is already full. The exit then shows **Drained** and stays out of rotation until you resume it or the gateway restarts. The last ready exit cannot be drained.
 
 ## Change policy
 

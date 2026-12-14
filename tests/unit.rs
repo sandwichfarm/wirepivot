@@ -1164,7 +1164,17 @@ async fn cold_backends_stop_and_restart_their_checks() {
     assert!(!probed(&mut pb, 300).await);
     // Cooling waits for open sessions, then stops the checks. Warming restarts them.
     let closed = a.cut();
+    tokio::pin!(closed);
     a.enter();
+    // Warming again within the drain window keeps the worker and its session.
+    a.heat(false);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    a.heat(true);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut closed)
+            .await
+            .is_err()
+    );
     a.heat(false);
     b.heat(true);
     assert!(probed(&mut pb, 2000).await);
@@ -2312,6 +2322,33 @@ fn diversity_swaps_idle_warm_exits_one_at_a_time() {
     assert_eq!(states(&p), [Ready, Ready, Cold, Ready, Cold]);
     drop(b);
     assert_eq!(states(&p), [Ready, Cold, Cold, Ready, Cold]);
+    // A yielding exit takes no new sessions, and a busy one does not hold up the
+    // next swap once its replacement is ready.
+    let p = placed(
+        &places,
+        Mode::RoundRobin,
+        Tuning {
+            warm: 3,
+            ..Default::default()
+        },
+    );
+    turn_on(&p);
+    assert_eq!(states(&p), [Ready, Ready, Ready, Warming, Cold]);
+    let leases: Vec<Lease> = (0..6).map(|_| Lease::acquire(&p, None).unwrap()).collect();
+    assert!(leases.iter().all(|l| l.index != 2));
+    drop(leases);
+    let pin = Way {
+        pick: Pick::Exit(2),
+        countries: vec![],
+        fallback: false,
+    };
+    let e = Lease::take(&p, None, &pin).unwrap();
+    up(&p, 3);
+    assert_eq!(states(&p), [Ready, Ready, Ready, Ready, Warming]);
+    up(&p, 4);
+    assert_eq!(states(&p), [Ready, Cold, Ready, Ready, Ready]);
+    drop(e);
+    assert_eq!(states(&p), [Ready, Cold, Cold, Ready, Ready]);
     // Turning diversity off while a swap is pending keeps every exit.
     let p = placed(
         &places,

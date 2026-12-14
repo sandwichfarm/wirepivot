@@ -232,6 +232,8 @@ const focus = computed(() => exits.value[selected.value]);
 const routable = (e) => ["Ready", "Degraded"].includes(e.state);
 // Drained by hand, whether or not its last streams have closed yet.
 const held = (e) => ["Draining", "Drained"].includes(e.state);
+// Not running: cold, or drained once its last stream closed.
+const asleep = (e) => ["Cold", "Drained"].includes(e.state);
 const ready = computed(() => exits.value.filter(routable));
 // Cold, drained and disabled exits are not expected to carry traffic.
 const pool = computed(() =>
@@ -1062,8 +1064,8 @@ const tiers = computed(() => {
     e = exits.value;
   return {
     All: o.length,
-    Warm: o.filter((i) => d.enabled[i] && e[i].state !== "Cold").length,
-    Cold: o.filter((i) => d.enabled[i] && e[i].state === "Cold").length,
+    Warm: o.filter((i) => d.enabled[i] && !asleep(e[i])).length,
+    Cold: o.filter((i) => d.enabled[i] && asleep(e[i])).length,
     Off: o.filter((i) => !d.enabled[i]).length,
   };
 });
@@ -1079,8 +1081,7 @@ const rowsInOrder = computed(() => {
         (tier.value === "All" ||
           (tier.value === "Off"
             ? !d.enabled[i]
-            : d.enabled[i] &&
-              (e.state === "Cold") === (tier.value === "Cold"))),
+            : d.enabled[i] && asleep(e) === (tier.value === "Cold"))),
     );
 });
 // With a warm limit, the first enabled exits in order start warm.
@@ -2050,7 +2051,7 @@ async function copy() {
               <i
                 v-for="e in members(p)"
                 :class="
-                  ['Cold', 'Drained'].includes(e.state)
+                  asleep(e)
                     ? ''
                     : ['Ready', 'Draining'].includes(e.state)
                       ? 'w'
@@ -2941,7 +2942,7 @@ async function copy() {
               <div class="meter">
                 <span class="wtier"
                   ><Flame />{{
-                    members(cur).filter((e) => e.state !== "Cold").length
+                    members(cur).filter((e) => !asleep(e)).length
                   }}
                   warm</span
                 >
@@ -2949,7 +2950,7 @@ async function copy() {
                   <i
                     v-for="e in members(cur)"
                     :class="
-                      ['Cold', 'Drained'].includes(e.state)
+                      asleep(e)
                         ? ''
                         : ['Ready', 'Draining'].includes(e.state)
                           ? 'w'
@@ -2959,7 +2960,7 @@ async function copy() {
                 </div>
                 <span class="wtier"
                   ><Snowflake />{{
-                    members(cur).filter((e) => e.state === "Cold").length
+                    members(cur).filter(asleep).length
                   }}
                   cold</span
                 >

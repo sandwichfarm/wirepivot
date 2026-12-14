@@ -191,7 +191,7 @@ impl Backend {
         }
         let mut tasks = JoinSet::new();
         let mut warm = self.warm.subscribe();
-        loop {
+        'run: loop {
             tokio::select! {
                 biased;
                 _ = self.until(RETIRING) => break,
@@ -203,19 +203,23 @@ impl Backend {
             let (urls, tls) = (runtime.urls.clone(), runtime.tls.clone());
             tasks.spawn(self.clone().monitor(pool.clone(), urls, tls.clone()));
             tasks.spawn(self.clone().gauge(pool.clone(), tls));
-            tokio::select! {
-                _ = warm.wait_for(|w| !*w) => (),
-                _ = self.until(RETIRING) => break,
-                Some(_) = tasks.join_next() => {
-                    failed.notify_one();
-                    break;
+            loop {
+                tokio::select! {
+                    _ = warm.wait_for(|w| !*w) => (),
+                    _ = self.until(RETIRING) => break 'run,
+                    Some(_) = tasks.join_next() => {
+                        failed.notify_one();
+                        break 'run;
+                    }
                 }
-            }
-            // Going cold: let open sessions finish within the drain window first.
-            let mut sessions = self.sessions.subscribe();
-            tokio::select! {
-                _ = timeout(runtime.drain, sessions.wait_for(|n| *n == 0)) => (),
-                _ = self.until(RETIRING) => break,
+                // Going cold: let open sessions finish within the drain window
+                // first. Warming again within it keeps the worker and its streams.
+                let mut sessions = self.sessions.subscribe();
+                tokio::select! {
+                    _ = timeout(runtime.drain, sessions.wait_for(|n| *n == 0)) => break,
+                    _ = warm.wait_for(|w| *w) => (),
+                    _ = self.until(RETIRING) => break 'run,
+                }
             }
             // Streams still open after the drain window close, as on removal.
             self.cooled.send_modify(|n| *n += 1);

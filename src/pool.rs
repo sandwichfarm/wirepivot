@@ -576,7 +576,7 @@ impl Pool {
         }
         // Never-failed exits first, in priority order, then the longest-cooled ones.
         cold.sort_by_key(|&i| self.workers[i].cooled);
-        self.make_way(&t, &cold, &enabled);
+        self.make_way(g, limit, &cold, &enabled);
         let mut started = vec![];
         while good(self) < limit && !cold.is_empty() {
             let i = cold.remove(self.spaced(&t, &cold, &enabled));
@@ -633,27 +633,34 @@ impl Pool {
     }
     // Diversity swaps an idle warm exit that shares a place with another warm
     // one for a cold exit apart from the rest, one at a time. The cold one starts
-    // first, so the pool never shrinks and busy exits are left alone.
-    fn make_way(&mut self, t: &Tuning, cold: &[usize], enabled: &[usize]) {
-        let spread = t.select == Select::Spread;
-        let mut warm = vec![];
+    // first, so the pool never shrinks. Busy exits and failover's active exit stay.
+    fn make_way(&mut self, g: usize, limit: usize, cold: &[usize], enabled: &[usize]) {
+        let t = self.tuning_of(g);
+        let (spread, level) = (t.select == Select::Spread, t.spread);
         for &i in enabled {
-            let w = &mut self.workers[i];
             // Turning diversity off keeps every exit in its place.
-            w.yields &= spread;
-            if w.warm {
-                warm.push(i)
-            }
+            self.workers[i].yields &= spread;
         }
-        if !spread || warm.iter().any(|&i| self.workers[i].yields) {
+        let staying: Vec<usize> = enabled
+            .iter()
+            .copied()
+            .filter(|&i| self.workers[i].warm && !self.workers[i].yields)
+            .collect();
+        // The next swap waits until the last one's replacement is ready.
+        let ready = staying
+            .iter()
+            .filter(|&&i| self.routable(i) && !self.failed(i))
+            .count();
+        if !spread || ready < limit && enabled.iter().any(|&i| self.workers[i].yields) {
             return;
         }
-        let level = t.spread;
         let apart =
             |p: &Self, a: usize, b: usize| places::apart(&p.workers[a], &p.workers[b], level);
-        let found = warm.iter().rev().copied().find(|&i| {
-            let others = || warm.iter().copied().filter(move |&w| w != i);
+        let current = self.groups[g].current;
+        let found = staying.iter().rev().copied().find(|&i| {
+            let others = || staying.iter().copied().filter(move |&w| w != i);
             self.workers[i].count == 0
+                && current != Some(i)
                 && self.routable(i)
                 && others().any(|w| !apart(self, i, w))
                 && cold.iter().any(|&c| others().all(|w| apart(self, c, w)))
@@ -760,6 +767,14 @@ impl Pool {
                         .iter()
                         .any(|c| c.eq_ignore_ascii_case(&self.workers[i].country))
             })
+            .collect();
+        // An exit making way takes new sessions only when no other exit can.
+        let spare = order
+            .iter()
+            .any(|&i| !self.workers[i].yields && eligible(i));
+        let order: Vec<usize> = order
+            .into_iter()
+            .filter(|&i| !spare || !self.workers[i].yields)
             .collect();
         let (mode, t) = (self.mode(g), self.tuning_of(g));
         // Stay on the active exit until it fails. Never move back on our own.
