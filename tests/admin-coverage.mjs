@@ -622,7 +622,7 @@ try {
   await id("my-home-tunnel.conf").fill("home");
   nextError = 422;
   await page.getByRole("button", { name: "Import 2 exits" }).click();
-  await dialog.getByText("Check the exit ID").waitFor();
+  await dialog.getByText("The gateway refused the import").waitFor();
   await page.getByRole("button", { name: "Import 2 exits" }).click();
   await visible("Imported 2 exits");
   assert.deepEqual(
@@ -690,6 +690,8 @@ try {
   await click("Overview");
   await dropFiles([["x.conf", "x"]], "dragover");
   assert.equal(await page.locator(".dropping").count(), 0);
+  await dropFiles([["elsewhere.conf", profile({ key: "k8" })]]);
+  assert.equal(await dialog.count(), 0);
   await page.evaluate(() =>
     document.querySelector("#app").__vue_app__.unmount(),
   );

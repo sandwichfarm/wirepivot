@@ -371,7 +371,9 @@ function choose(event) {
   event.target.value = "";
 }
 function drop(event) {
-  receive([...(event.dataTransfer?.files || [])]);
+  dragging.value = false;
+  if (page.value === "Exits" && !editor.value)
+    receive([...(event.dataTransfer?.files || [])]);
 }
 function dragover(event) {
   if (canImport.value && page.value === "Exits" && !editor.value)
@@ -504,7 +506,9 @@ async function request(path, data) {
   });
   if (path === "exits" && r.status === 422)
     throw Error(
-      "Check the exit ID, SOCKS address and credentials or profile. IDs, addresses and WireGuard keys must be unique.",
+      data.change.action === "import"
+        ? "The gateway refused the import. A profile may already be in the pool with the same key and peer, or a SOCKS address may be taken."
+        : "Check the exit ID, SOCKS address and credentials or profile. IDs and addresses must be unique, and so must each WireGuard key and peer pair.",
     );
   if (path === "endpoint" && r.status === 422)
     throw Error(
