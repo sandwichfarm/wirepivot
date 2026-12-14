@@ -5,6 +5,7 @@ import { chromium } from "playwright";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import { data } from "./fixture.mjs";
+import { zip, profile } from "./zip.mjs";
 
 // Probe bins ignore stale results and preserve failures in a mixed minute.
 data.exits[1].worker.history.push(
@@ -28,12 +29,16 @@ await build({
       transform(code, id) {
         if (id === resolve("admin/main.js"))
           return instrument.instrumentSync(code, "main.js");
-        if (id === resolve("admin/Console.vue"))
+        if (
+          ["Console.vue", "Suggest.vue"].some((f) => id === resolve("admin", f))
+        )
           return code.replace(
-            /<script setup>([\s\S]*?)<\/script>/,
-            (_, script) =>
-              "<script setup>" +
-              instrument.instrumentSync(script, "Console.vue") +
+            /<script( setup)?>([\s\S]*?)<\/script>/,
+            (_, setup = "", script) =>
+              "<script" +
+              setup +
+              ">" +
+              instrument.instrumentSync(script, id.split("/").pop()) +
               "</script>",
           );
       },
@@ -51,6 +56,32 @@ page.on("pageerror", (e) => errors.push(String(e)));
 const click = (name) => page.getByRole("button", { name, exact: true }).click();
 const visible = (text) => page.getByText(text).first().waitFor();
 const fill = (i, value) => page.locator("input").nth(i).fill(String(value));
+// Drops files built in the page, as a file manager would.
+const dropFiles = (files, type = "drop") =>
+  page.evaluate(
+    ([files, type]) => {
+      const dt = new DataTransfer();
+      for (const [name, text] of files) dt.items.add(new File([text], name));
+      document.querySelector("main.wrap").dispatchEvent(
+        new DragEvent(type, {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    },
+    [files, type],
+  );
+const choose = async (button, files) => {
+  const chooser = page.waitForEvent("filechooser");
+  await click(button);
+  await (await chooser).setFiles(files);
+};
+const conf = (name, options) => ({
+  name,
+  mimeType: "text/plain",
+  buffer: Buffer.from(profile(options)),
+});
 let nextError, delay, response;
 let lastChange;
 await page.route("**/*", async (route) => {
@@ -84,7 +115,8 @@ await page.route("**/*", async (route) => {
     if (change.action === "remove")
       data.exits = data.exits.filter((e) => e.worker.id !== change.id);
     else {
-      const { id, city, country, socks, managed } = change.exit;
+      const { id, city, country, socks, managed } =
+        change.exit || change.exits[0];
       const item = {
         worker: { id, city, country, managed, count: 0, ms: 0, history: [] },
         state: "Warming",
@@ -93,11 +125,23 @@ await page.route("**/*", async (route) => {
         has_credentials:
           !change.clear_credentials &&
           Boolean(
-            change.exit.secret ||
+            change.exit?.secret ||
             data.exits.find((e) => e.worker.id === id)?.has_credentials,
           ),
       };
       if (change.action === "add") data.exits.push(item);
+      else if (change.action === "import")
+        for (const x of change.exits)
+          data.exits.push({
+            ...item,
+            worker: {
+              ...item.worker,
+              id: x.id,
+              city: x.city,
+              country: x.country,
+            },
+            web_socks: x.socks || "127.0.0.1:" + (12000 + data.exits.length),
+          });
       else data.exits[data.exits.findIndex((e) => e.worker.id === id)] = item;
     }
     data.policy.order = data.exits.map((e) => e.worker.id);
@@ -377,6 +421,9 @@ try {
   await click("Exits");
   await visible("Web editing is disabled");
   assert.equal(await page.getByText("Add exit").count(), 0);
+  // Without web editing, dropped files are ignored.
+  await dropFiles([["ignored.conf", "x"]]);
+  assert.equal(await page.getByRole("dialog").count(), 0);
   data.web_exits = true;
   data.wireproxy = true;
   await page.clock.fastForward(5100);
@@ -429,6 +476,220 @@ try {
   await click("Remove");
   await click("Confirm removal");
   await visible("No exits configured");
+
+  // Import: read, check and confirm several profiles in one dialog.
+  const big = "#".repeat(70 * 1024);
+  await choose("Import profiles", [
+    conf("mullvad-se-sto-wg-001.conf", { peer: "p1" }),
+    conf("copy of mullvad-se-sto-wg-001.conf", { peer: "p1" }),
+    conf("my-home-tunnel.conf", { key: "k2" }),
+    conf("plain.conf", { key: "k3" }),
+    {
+      name: "notes.conf",
+      mimeType: "text/plain",
+      buffer: Buffer.from("hello"),
+    },
+    { name: "big.conf", mimeType: "text/plain", buffer: Buffer.from(big) },
+    {
+      name: "broken.zip",
+      mimeType: "application/zip",
+      buffer: Buffer.from("PK"),
+    },
+    {
+      name: "huge.zip",
+      mimeType: "application/zip",
+      buffer: Buffer.alloc(8 * 1024 * 1024 + 1),
+    },
+    {
+      name: "proton.zip",
+      mimeType: "application/zip",
+      buffer: Buffer.from(
+        await zip([
+          ["configs/", ""],
+          ["__MACOSX/configs/._wg-NL-FREE-12.conf", "x"],
+          [
+            "configs/wg-NL-FREE-12.conf",
+            profile({ key: "k4", note: "# NL-FREE#12" }),
+            8,
+          ],
+          ["configs/readme.txt", "hello"],
+          ["configs/odd.conf", "x", 12],
+          ["configs/stored.conf", big],
+        ]),
+      ),
+    },
+  ]);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Same key and peer as another file").waitFor();
+  for (const text of [
+    "Not a WireGuard profile or too large",
+    "From profile",
+    "From file name",
+    "Not detected",
+  ])
+    await dialog.getByText(text).first().waitFor();
+  assert.equal(await dialog.getByText("This file is skipped").count(), 7);
+  const field = (name) => (file) =>
+    page.locator(`[aria-label="${name} for ${file}"]`);
+  const [id, country, city] = ["Exit ID", "Country", "City"].map(field);
+  assert.equal(
+    await id("mullvad-se-sto-wg-001.conf").inputValue(),
+    "se-sto-001",
+  );
+  assert.equal(await id("wg-NL-FREE-12.conf").inputValue(), "nl-12");
+  assert.equal(await country("wg-NL-FREE-12.conf").inputValue(), "Netherlands");
+  assert.equal(
+    await city("mullvad-se-sto-wg-001.conf").inputValue(),
+    "Stockholm",
+  );
+  await id("my-home-tunnel.conf").fill("bad id!");
+  await visible("Use 1–48 letters");
+  await id("my-home-tunnel.conf").fill("se-sto-001");
+  await visible("This ID is already used");
+  assert.ok(
+    await page.getByRole("button", { name: /^Import 4 exits$/ }).isDisabled(),
+  );
+  await id("my-home-tunnel.conf").fill("home");
+  // A known city fills in a missing country. Free text is kept as typed.
+  await city("my-home-tunnel.conf").fill("genev");
+  await page.keyboard.press("Enter");
+  assert.equal(
+    await country("my-home-tunnel.conf").inputValue(),
+    "Switzerland",
+  );
+  await dialog.getByText("Edited").first().waitFor();
+  await city("plain.conf").fill("Smallville");
+  await page.keyboard.press("Enter");
+  assert.equal(await country("plain.conf").inputValue(), "");
+  await city("wg-NL-FREE-12.conf").fill("Rotterdam");
+  await page.keyboard.press("Enter");
+  assert.equal(await country("wg-NL-FREE-12.conf").inputValue(), "Netherlands");
+  // Arrow keys, filtering by prefix and substring, and pointer choice.
+  await country("plain.conf").fill("zzz");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Escape");
+  assert.equal(await country("plain.conf").inputValue(), "");
+  await country("plain.conf").fill("ger");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  assert.equal(
+    await page.locator("[role=option][aria-selected=true]").innerText(),
+    "Nigeria\nNG",
+  );
+  await page.getByRole("option", { name: /Germany/ }).hover();
+  await page.getByRole("option", { name: /Germany/ }).click();
+  assert.equal(await country("plain.conf").inputValue(), "Germany");
+  await country("plain.conf").click();
+  await page.keyboard.press("Enter");
+  assert.equal(await country("plain.conf").inputValue(), "Germany");
+  // Leaving a field keeps typed text in free fields and resets the others.
+  await country("plain.conf").fill("Fran");
+  await city("plain.conf").fill("Hamburg ");
+  await id("plain.conf").click();
+  assert.equal(await country("plain.conf").inputValue(), "Germany");
+  assert.equal(await city("plain.conf").inputValue(), "Hamburg");
+  await city("plain.conf").click();
+  await page.keyboard.press("Tab");
+  await city("plain.conf").fill("");
+  await page.keyboard.press("Enter");
+  for (const file of ["big.conf", "notes.conf"])
+    await page.getByRole("button", { name: "Leave out " + file }).click();
+  await page.keyboard.press("Escape");
+  assert.equal(await dialog.count(), 0);
+  // An archive without profiles opens nothing.
+  await choose("Import profiles", [
+    {
+      name: "empty.zip",
+      mimeType: "application/zip",
+      buffer: Buffer.from(await zip([["readme.txt", "hello"]])),
+    },
+  ]);
+  assert.equal(await dialog.count(), 0);
+  // Dropping works anywhere on the page. Other drags are ignored.
+  await dropFiles([["x.conf", "x"]], "dragover");
+  await visible("Drop to import WireGuard profiles");
+  await page.locator(".dropping").dispatchEvent("dragleave");
+  await dropFiles([], "dragover");
+  await page.locator("main.wrap").dispatchEvent("dragleave");
+  await page.locator("main.wrap").dispatchEvent("drop");
+  assert.equal(await dialog.count(), 0);
+  await dropFiles([
+    ["mullvad-se-sto-wg-001.conf", profile({ peer: "p1" })],
+    ["my-home-tunnel.conf", profile({ key: "k2" })],
+  ]);
+  await id("my-home-tunnel.conf").fill("home");
+  nextError = 422;
+  await page.getByRole("button", { name: "Import 2 exits" }).click();
+  await dialog.getByText("Check the exit ID").waitFor();
+  await page.getByRole("button", { name: "Import 2 exits" }).click();
+  await visible("Imported 2 exits");
+  assert.deepEqual(
+    data.exits.map((e) => [e.worker.id, e.worker.country, e.web_socks]),
+    [
+      ["se-sto-001", "se", "127.0.0.1:12000"],
+      ["home", "", "127.0.0.1:12001"],
+    ],
+  );
+
+  // Country and city change in place from the exit header.
+  await page.getByRole("button", { name: "Change country" }).first().click();
+  await page.keyboard.type("ger");
+  await page.keyboard.press("Enter");
+  await visible("Country updated. The exit kept running.");
+  assert.equal(data.exits[0].worker.country, "de");
+  await page.getByRole("button", { name: "Change city" }).click();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".place-pop").count(), 0);
+  await page.getByRole("button", { name: "Change city" }).click();
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "Change city" }).click();
+  await page.keyboard.type("Berlin");
+  nextError = 409;
+  await page.keyboard.press("Enter");
+  await visible("Revision conflict");
+  await page.getByRole("button", { name: "Change city" }).click();
+  await page.keyboard.type("Berlin");
+  await page.keyboard.press("Enter");
+  await visible("City updated");
+  await page.getByRole("button", { name: "Change country" }).first().click();
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Enter");
+  await visible("Set country");
+  await page.getByRole("button", { name: "Change city" }).click();
+  await page.keyboard.type("Oslo");
+  await page.keyboard.press("Enter");
+  await visible("Norway");
+  // An ID in the pool is refused, and the pool holds at most 128 exits.
+  await choose("Import profiles", [conf("se-sto.conf", { key: "k5" })]);
+  await id("se-sto.conf").fill("home");
+  await visible("This ID is already used");
+  await id("se-sto.conf").fill("extra");
+  await country("se-sto.conf").fill("");
+  await page.keyboard.press("Enter");
+  await city("se-sto.conf").click();
+  await page.getByRole("option", { name: /Berlin/ }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Import 1 exit" }).click();
+  await visible("Imported 1 exit.");
+  await choose(
+    "Import profiles",
+    Array.from({ length: 126 }, (_, i) =>
+      conf(`bulk-${i}.conf`, { key: "b" + i }),
+    ),
+  );
+  await visible("The pool holds at most 128 exits.");
+  await page.getByRole("button", { name: "Close" }).click();
+  await choose("Import profiles", [conf("solo.conf", { key: "k6" })]);
+  await page.getByRole("button", { name: "Leave out solo.conf" }).click();
+  assert.equal(await dialog.count(), 0);
+  await choose("Import profiles", [conf("again.conf", { key: "k7" })]);
+  await page.getByRole("button", { name: "Cancel" }).click();
+  // Only the exits page takes drops.
+  await click("Overview");
+  await dropFiles([["x.conf", "x"]], "dragover");
+  assert.equal(await page.locator(".dropping").count(), 0);
   await page.evaluate(() =>
     document.querySelector("#app").__vue_app__.unmount(),
   );
@@ -436,7 +697,11 @@ try {
   const map = coverage.createCoverageMap(
     await page.evaluate(() => window.__coverage__),
   );
-  assert.deepEqual(map.files().sort(), ["Console.vue", "main.js"]);
+  assert.deepEqual(map.files().sort(), [
+    "Console.vue",
+    "Suggest.vue",
+    "main.js",
+  ]);
   for (const filename of map.files()) {
     const file = map.fileCoverageFor(filename);
     const summary = file.toSummary();

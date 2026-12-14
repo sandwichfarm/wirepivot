@@ -1727,3 +1727,330 @@ button.pos:hover:enabled {
   background: var(--pale);
   color: var(--blue);
 }
+/* Flags without a drawing show their country code. */
+.flag[data-cc]:not(.de, .fi, .nl, .gb, [data-cc=""])::after {
+  content: attr(data-cc);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font: 600 9px/1 var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #3d5677;
+}
+.flag.big[data-cc]::after {
+  font-size: 11px;
+}
+/* Autosuggest */
+.suggest {
+  position: relative;
+  display: block;
+}
+.suggest input {
+  border: 1px solid #c7d4e4;
+  padding: 8px 10px;
+  font-size: 14px;
+}
+.suggest input[aria-invalid] {
+  border-color: #d9827f;
+}
+.suggest ul {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 100%;
+  width: max-content;
+  max-width: 300px;
+  max-height: 248px;
+  overflow: auto;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: white;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  box-shadow: 0 8px 24px #17304a26;
+  font-weight: 450;
+}
+.suggest li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  font-size: 14px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.suggest li[aria-selected="true"] {
+  background: var(--pale);
+  color: var(--blue);
+}
+.suggest li small {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.suggest li .flag {
+  width: 21px;
+  height: 14px;
+}
+/* Inline country and city */
+.place {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.place .where {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+.place button.plain {
+  border-radius: 4px;
+}
+.place button.city {
+  font-size: 20px;
+  font-weight: 620;
+  line-height: 1.2;
+}
+.place button.country {
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--muted);
+}
+.place button.unset {
+  color: var(--blue);
+  font-weight: 500;
+}
+.place button.city.unset {
+  font-size: 16px;
+}
+.place button:hover:enabled .flag {
+  box-shadow:
+    inset 0 0 0 1px #0e254a13,
+    0 0 0 2px #94b1d6;
+}
+.place-pop {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 4;
+  width: 300px;
+  padding: 10px;
+  background: white;
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px #17304a30;
+  font-size: 12px;
+}
+.place-pop::before {
+  background: white;
+  border-left: 1px solid var(--rule);
+  border-top: 1px solid var(--rule);
+  top: -5px;
+}
+.place-pop small {
+  display: block;
+  margin-top: 8px;
+  color: var(--muted);
+}
+.place-pop kbd {
+  background: var(--bg);
+  border: 1px solid var(--rule);
+  margin-left: 0;
+}
+.place-pop .suggest ul {
+  position: static;
+  margin-top: 6px;
+  max-width: none;
+  width: 100%;
+  box-shadow: none;
+  border: 0;
+  padding: 0;
+}
+/* Import */
+.drop-note {
+  margin-top: 14px !important;
+  font-size: 13px;
+  color: var(--muted);
+}
+.empty-pool .flex {
+  justify-content: center;
+}
+.empty-pool .flex button {
+  margin: 0;
+}
+.dropping {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  background: #f4f7fbd9;
+  padding: 24px;
+}
+.dropping div {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  width: min(560px, 100%);
+  padding: 56px 24px;
+  border: 2px dashed #7ea6dc;
+  border-radius: 14px;
+  background: var(--pale);
+  color: var(--blue);
+  pointer-events: none;
+}
+.dropping svg {
+  width: 34px;
+  height: 34px;
+}
+.dropping b {
+  font-size: 18px;
+}
+.dropping small {
+  color: var(--muted);
+}
+.modal-back {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  align-items: start;
+  justify-items: center;
+  overflow: auto;
+  padding: 7vh 20px 40px;
+  background: #17294266;
+}
+.modal {
+  width: min(1120px, 100%);
+  padding: 22px 24px;
+  box-shadow: 0 24px 60px #0f203a40;
+}
+.modal > p {
+  margin: 6px 0 16px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.modal .heading {
+  margin: 0;
+  padding: 0 0 12px;
+}
+.modal .alert {
+  margin: 16px 0;
+}
+.imports .line {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.3fr) 1fr 1.15fr 1.15fr 0.95fr 22px;
+  gap: 12px;
+  align-items: start;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.imports .line.head {
+  padding: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.imports .file {
+  padding-top: 8px;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.imports label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.imports label > input {
+  border: 1px solid #c7d4e4;
+  padding: 8px 10px;
+  font-size: 14px;
+}
+.imports input[aria-invalid] {
+  border-color: #d9827f;
+}
+.imports small {
+  font-size: 12px;
+}
+.imports .source {
+  color: var(--muted);
+}
+.imports .missing {
+  color: #9a6408;
+}
+.problem {
+  color: #a22d2b;
+}
+.imports .skip-note {
+  grid-column: span 4;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 7px;
+  font-size: 13px;
+}
+.imports .skip-note svg {
+  width: 16px;
+  height: 16px;
+}
+.imports .skipped .file {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.imports .line > button {
+  margin-top: 9px;
+  color: var(--muted);
+}
+.imports .line > button svg {
+  width: 17px;
+  height: 17px;
+}
+@media (max-width: 860px) {
+  .imports .line {
+    grid-template-columns: 1fr 1fr 22px;
+  }
+  .imports .line.head {
+    display: none;
+  }
+  .imports .file {
+    grid-column: 1 / 3;
+  }
+  .imports .skip-note {
+    grid-column: 1 / 3;
+  }
+}
+.suggest:has(> .flag) input {
+  padding-left: 40px;
+}
+.suggest > .flag {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  translate: 0 -50%;
+  width: 21px;
+  height: 14px;
+  pointer-events: none;
+}
+.panel:has(.place-pop) {
+  overflow: visible;
+}
+.title > button.import {
+  margin-left: auto;
+}
+.place-pop.pop {
+  white-space: normal;
+}

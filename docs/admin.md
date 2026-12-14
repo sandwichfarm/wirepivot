@@ -34,6 +34,24 @@ When the console is enabled, **Exits → Add exit** is available by default. You
 - For an external SOCKS5 worker, enter its address. Leave credentials blank for a proxy that accepts unauthenticated connections. Otherwise enter `username:password` with a password of 12–255 printable ASCII characters without spaces.
 - Exits from TOML or `WIREPIVOT_EXITS` appear as **Startup**. Change their definitions at the source. You can edit or remove **Admin** exits here. Leave the secret blank when editing to keep it. Select **Remove saved credentials** to switch to unauthenticated SOCKS5. When changing the address of an authenticated worker, enter fresh credentials or explicitly remove them.
 
+### Import WireGuard profiles
+
+**Exits → Import profiles** takes one or more `.conf` files, or a provider's `.zip` bundle. You can also drop them anywhere on the Exits page. Profiles are read in the browser. Nothing is sent until you confirm.
+
+A dialog lists one row per profile. Each row shows a proposed exit ID, a country and a city, and says where each guess came from:
+
+- **From profile**: a server comment such as Proton's `# NL-FREE#12`, or the endpoint host name, such as `de-fra.prod.surfshark.com`.
+- **From file name**: names such as `mullvad-se-sto-wg-001.conf`, `AirVPN_NL-Amsterdam_…conf` or `NordVPN Japan #673.conf`, plus folders inside a zip.
+- **Not detected**: fill it in or leave it blank. Country and city are only labels.
+
+Correct any row, or leave one out, then confirm. The country and city fields suggest matches as you type. A profile the gateway would reject is marked and skipped. This covers unsupported settings, a missing default route or numeric DNS, or the same key and peer as another file. Each exit gets a free loopback SOCKS port unless you enter one. All rows are added in one revision, or none are.
+
+One device key may be reused across a provider's servers, as Mullvad does. Two exits are duplicates only when they share both the private key and the peer.
+
+### Change the country or city
+
+Select an **Admin** exit and click its flag, country or city in the header. Type to filter, then press Enter to save or Escape to cancel. An empty value clears the label. Label changes restart nothing.
+
 Saving an exit validates the combined pool and updates the state file atomically. The gateway keeps accepting connections throughout. Exits you did not change keep their workers, health history and streams. A changed or removed exit stops taking new assignments at once, lets its streams finish for up to `drain_seconds`, then closes the rest and stops its worker. A label-only edit restarts nothing. A new managed worker starts after any draining managed worker has stopped, so a WireGuard identity never runs twice. New workers must pass their health checks. Removing the last exit leaves the console available. Restarting the gateway or redeploying its container still closes every stream, so group exit edits and schedule restarts when clients can reconnect.
 
 **Protect the state file and its backups as secrets.** It now contains any profiles and credentials entered in the console, in plaintext, alongside policy. Use an owner-only directory on persistent storage. The API never returns saved credentials. Anyone with the admin token can choose where traffic exits. Only grant it to trusted operators.

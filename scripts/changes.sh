@@ -12,7 +12,7 @@ else
         admin=true rust=true ;;
       # The binary embeds the built console, and the live tunnel run drives it in a browser.
       admin/dist/*|tests/console.mjs) admin=true rust=true ;;
-      admin/*|tests/admin-coverage.mjs|tests/fixture.mjs) admin=true ;;
+      admin/*|tests/admin-coverage.mjs|tests/fixture.mjs|tests/wg.test.mjs|tests/zip.mjs) admin=true ;;
       src/*|Cargo.toml|Cargo.lock|tests/unit.rs|tests/tunnels.py|scripts/coverage.sh|scripts/tools.sh|scripts/upstream.sh)
         rust=true ;;
     esac
