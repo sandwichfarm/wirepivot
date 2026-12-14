@@ -115,6 +115,73 @@ pub struct Tuning {
     // then drains. Left out of state files while off, so older releases still load them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub handover: bool,
+    // How a strategy chooses among eligible exits. Left out of state files while
+    // at their defaults, so older releases still load them.
+    #[serde(skip_serializing_if = "unset")]
+    pub select: Select,
+    #[serde(skip_serializing_if = "unset")]
+    pub spread: Level,
+    #[serde(skip_serializing_if = "unset")]
+    pub speed: Speed,
+}
+fn unset<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+// What a strategy prefers among the exits it may use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Select {
+    // The configured order, as before.
+    #[default]
+    Order,
+    // An exit in another place than the last one.
+    Spread,
+    // Faster exits, by periodic download tests.
+    Speed,
+}
+// How far apart two exits must be to count as diverse, finest first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    City,
+    #[default]
+    Country,
+    Continent,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Prefer {
+    // More new connections to faster exits, in proportion to their speed.
+    #[default]
+    Weighted,
+    // Every new connection to the fastest usable exit.
+    Fastest,
+}
+pub const SPEED_URL: &str = "https://speed.cloudflare.com/__down?bytes=10000000";
+// The periodic download test behind speed selection.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct Speed {
+    pub url: String,
+    // Seconds between tests of one exit.
+    #[serde(deserialize_with = "duration")]
+    pub every: u64,
+    // Most megabytes read per test.
+    pub size: u64,
+    pub prefer: Prefer,
+    // Mbps below which an exit is used only when nothing faster is usable. 0 is off.
+    pub floor: u64,
+}
+impl Default for Speed {
+    fn default() -> Self {
+        Self {
+            url: SPEED_URL.to_owned(),
+            every: 1800,
+            size: 10,
+            prefer: Prefer::Weighted,
+            floor: 0,
+        }
+    }
 }
 impl Default for Tuning {
     fn default() -> Self {
@@ -135,6 +202,9 @@ impl Default for Tuning {
             budget: 4,
             idle: 300,
             handover: false,
+            select: Select::Order,
+            spread: Level::Country,
+            speed: Speed::default(),
         }
     }
 }
@@ -165,6 +235,12 @@ pub struct Rotation {
     pub passes: u64,
     pub failures: u64,
     pub slow: u64,
+    #[serde(skip_serializing_if = "unset")]
+    pub select: Select,
+    #[serde(skip_serializing_if = "unset")]
+    pub spread: Level,
+    #[serde(skip_serializing_if = "unset")]
+    pub speed: Speed,
 }
 impl Default for Rotation {
     fn default() -> Self {
@@ -179,6 +255,9 @@ impl Default for Rotation {
             passes: t.passes,
             failures: t.failures,
             slow: t.slow,
+            select: t.select,
+            spread: t.spread,
+            speed: t.speed,
         }
     }
 }
@@ -195,6 +274,9 @@ impl Rotation {
             passes: self.passes,
             failures: self.failures,
             slow: self.slow,
+            select: self.select,
+            spread: self.spread,
+            speed: self.speed.clone(),
             ..base.clone()
         }
     }
@@ -276,6 +358,15 @@ fn tuning(t: &Tuning) -> Result<()> {
             && t.warm <= 128,
         "invalid limits"
     );
+    let speed = &t.speed;
+    ensure!(
+        (60..=604_800).contains(&speed.every)
+            && (1..=1000).contains(&speed.size)
+            && speed.floor <= 100_000
+            && speed.url.len() <= 2048,
+        "invalid speed test settings"
+    );
+    probe(&speed.url).context("invalid speed test URL")?;
     Ok(())
 }
 pub(crate) fn label(s: &str, max: usize) -> bool {

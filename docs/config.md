@@ -30,7 +30,7 @@ With the [admin console](./admin.md#manage-exits) enabled, `[admin].web_exits` d
 
 The console's [Mullvad relay browser](./admin.md#add-mullvad-relays) calls `https://api.mullvad.net` from the gateway. Set `mullvad_api = ""` under `[admin]` to turn it off. Another `https://` origin may be set for testing. It is trusted through the system roots and `probe_ca`.
 
-The combined pool supports up to 128 exits. Each needs a unique **id** of up to 48 ASCII letters, numbers, underscores or hyphens and a unique **socks** address with port. The optional **city** and **country** labels are for display. Worker addresses can use service names in external mode.
+The combined pool supports up to 128 exits. Each needs a unique **id** of up to 48 ASCII letters, numbers, underscores or hyphens and a unique **socks** address with port. The optional **city** and **country** labels are shown in the console and drive [location diversity](./routing.md#exit-selection). Use two-letter ISO 3166 country codes. Worker addresses can use service names in external mode.
 
 A managed worker requires **wg_config** and a loopback SOCKS address. Wirepivot generates independent credentials in an owner-only temporary wrapper for each worker. For external SOCKS5 workers, omit **auth_file** to connect without authentication. Set it to an owner-only file containing `username:password` when the proxy requires authentication. Wirepivot only offers the configured method. Passwords must contain 12–255 printable ASCII characters without spaces. Proxy and admin secrets are separate.
 
@@ -51,7 +51,31 @@ Time values are seconds. **min** and **max** also accept durations such as `"45s
 | total / limit | 4096 / 1024 | Gateway and per-exit connections, up to 1 million total |
 | budget | 4 | Combined upstream setup budget, 1–120. Each attempt gets half |
 | idle | 300 | Inactivity sampling interval, 1–86400. Streams can last up to two intervals without traffic |
+| select | order | [Exit selection](./routing.md#exit-selection): `order`, `spread` (location diversity) or `speed` |
+| spread | country | With `select = "spread"`, how far apart consecutive exits should be: `city`, `country` or `continent` |
+| speed | | With `select = "speed"`, the download test table below |
 | handover | false | **Experimental.** When a managed exit's profile changes to another WireGuard key or server, run the old and new tunnels side by side. The old tunnel keeps its streams and takes new ones until the new tunnel passes its checks, for at most 60 s. Then it drains for up to `drain_seconds`. A new tunnel whose SOCKS address is still held starts on a spare port of the same host. A change that keeps both the key and the server still waits for the old tunnel to stop |
+
+Speed tests are set under **[tuning.speed]**, or **[pools.rotation.speed]** for a pool.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| url | `https://speed.cloudflare.com/__down?bytes=10000000` | An `https://` URL that returns 200 and a body of at least 64 KiB |
+| every | 30m | Time between tests of one exit, 1m to 7 days. Accepts durations |
+| size | 10 | Most megabytes read per test, 1–1000. A test also stops after 15 s |
+| prefer | weighted | `weighted` shares new connections in proportion to speed. `fastest` sends them all to the fastest usable exit |
+| floor | 0 | Mbps below which an exit is used only when no faster exit is usable. 0 is off |
+
+```toml
+[tuning]
+select = "speed"
+[tuning.speed]
+every = "1h"
+prefer = "fastest"
+floor = 20
+```
+
+Selection settings are left out of the state file while they are at their defaults, so an older release can still load it.
 
 Size limits for available memory and file descriptors. Each active stream needs two sockets at the gateway and two 16 KiB relay buffers, plus runtime and worker overhead. Additional sockets are used during probes and setup.
 
@@ -93,7 +117,7 @@ to = "block"
 | --- | --- |
 | pools.name | 1–32 characters, unique. Up to 32 pools |
 | pools.policy | round_robin (default), random or failover |
-| pools.rotation | schedule, min, max, warm, interval, timeout, passes, failures and slow, with the same meaning and defaults as under [tuning] |
+| pools.rotation | schedule, min, max, warm, interval, timeout, passes, failures, slow, select, spread and speed, with the same meaning and defaults as under [tuning] |
 | pools.probes | Up to 8 `https://` URLs or `host:port` connect checks. Empty uses `probe_urls` |
 | pools.exits | Member exit IDs in priority order |
 | rules.name | 1–64 characters. Up to 64 rules |

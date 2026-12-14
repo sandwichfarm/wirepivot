@@ -8,9 +8,30 @@
 | random | A uniform draw from eligible warm exits, skipping the last choice whenever possible |
 | failover | One active exit for everything. It switches only when the active exit goes down, or degrades when `degraded` is on, and never moves back on its own |
 
+Each strategy works through a pool's exits in a [selection](#exit-selection) order: the configured order by default.
+
 With `schedule = true`, random closes each session after its own random lifetime between `min` and `max`. The client reconnects and gets a fresh draw, so long-lived sessions change exit too. Lifetimes are independent, so clients do not all reconnect at once. Without a schedule, an open stream keeps its exit until it ends. The older `random_time` setting, which shared one exit for a window, loads as random with the schedule off.
 
 Eligibility requires fresh health evidence, remaining capacity and an enabled warm exit that is not draining. A degraded exit is ready but failed a probe within the `failures` limit or answered slower than `slow` milliseconds. It keeps taking connections unless `degraded = true`, in which case healthy exits are preferred and degraded ones are a last resort. Distinct configs can share a public IP. Selection happens per gateway process.
+
+## Exit selection
+
+`select` decides which exits a strategy prefers. It is set for the gateway, or per pool, and never refuses a connection: when no exit fits the preference, any usable exit serves. Health, capacity, retries and a rule's country filter still apply first.
+
+| select | Round robin | Random | Failover |
+| --- | --- | --- | --- |
+| order (default) | The next exit in order | A uniform draw | The first usable exit in order |
+| spread | The least recently used exit apart from the last one | A draw among exits apart from the last one | On failure, the first exit apart from the failed one |
+| speed, weighted | Turns in proportion to measured speed | A draw weighted by measured speed | On failure, the fastest usable exit |
+| speed, fastest | The fastest usable exit | The fastest usable exit | On failure, the fastest usable exit |
+
+Failover stays sticky under every selection. It only chooses again when the active exit fails.
+
+**Location diversity** (`spread`) compares an exit with the last one used, at the chosen level. `city` means a different city is good enough, `country` a different country, and `continent` a different continent. Places come from each exit's `city` and `country`, and the continent from the country code. Exits in different countries also count as being in different cities, so a missing city does not hide a known country. When no exit is apart at the chosen level, a finer level is tried, then any usable exit. The console warns when exits lack a city or country, when a country code has no known continent, and when every exit is in one place. Round robin uses turns here rather than a fixed cursor, so the preference never starves an exit.
+
+**Speed** tests each warm exit's download speed through its tunnel every `speed.every`, one exit at a time so tests do not share bandwidth. A test reads up to `speed.size` megabytes from `speed.url`, for at most 15 seconds after the headers. The result is averaged with the previous one. A failed test keeps the last result. Cold exits are not tested and keep their last result. Untested exits are weighted like the average of the tested ones and rank after them. With `floor` set, slower tested exits are used only when no other exit is usable. Tests use real bandwidth on each exit, so keep the interval long.
+
+The warm pool follows the selection too. Location diversity starts the cold exit that is apart from the exits still serving, and speed starts the fastest measured cold exits first.
 
 ## Warm pool
 

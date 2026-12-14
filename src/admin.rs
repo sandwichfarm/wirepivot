@@ -231,6 +231,7 @@ async fn status(State(app): State<App>) -> Json<Value> {
             json!({
                 "worker":w, "state":p.state(i), "health":p.health(i),
                 "handover":p.standby(i).is_some(),
+                "continent":crate::places::continent(&w.country),
                 "web_socks":entry.map(|e| &e.socks),
                 "has_credentials":entry.is_some_and(|e| !e.managed && !e.secret.is_empty()),
                 "mullvad_device":entry.and_then(|e| device(&e.id)),

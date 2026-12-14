@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, Settings},
+    config::{self, Settings, Speed},
     pool::Shared,
     protocol::{self, Target},
     rules::Probe,
@@ -14,7 +14,7 @@ use tokio::{
     process::Command,
     sync::{Notify, watch},
     task::JoinSet,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_rustls::{
     TlsConnector,
@@ -31,6 +31,9 @@ const CUT: u8 = 2;
 const STOPPED: u8 = 3;
 // Longest a retiring tunnel stands in for a successor that never becomes ready.
 const HANDOVER_LIMIT: Duration = Duration::from_secs(60);
+// Longest a speed test reads its response.
+const SPEED_TIME: Duration = Duration::from_secs(15);
+static GAUGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct Backend {
     pub id: String,
@@ -188,7 +191,8 @@ impl Backend {
                 tasks.spawn(self.clone().supervise(pool.clone()));
             }
             let (urls, tls) = (runtime.urls.clone(), runtime.tls.clone());
-            tasks.spawn(self.clone().monitor(pool.clone(), urls, tls));
+            tasks.spawn(self.clone().monitor(pool.clone(), urls, tls.clone()));
+            tasks.spawn(self.clone().gauge(pool.clone(), tls));
             tokio::select! {
                 _ = warm.wait_for(|w| !*w) => (),
                 _ = self.until(RETIRING) => break,
@@ -272,6 +276,21 @@ impl Backend {
         }
     }
     async fn test(&self, url: &Uri, tls: TlsConnector) -> Result<()> {
+        let mut conn = self.get(url, tls).await?;
+        let mut head = [0; 13];
+        conn.read_exact(&mut head).await?;
+        ensure!(
+            &head == b"HTTP/1.1 204 " || &head == b"HTTP/1.0 204 ",
+            "expected HTTPS 204"
+        );
+        Ok(())
+    }
+    // Send a GET for the URL through this exit.
+    async fn get(
+        &self,
+        url: &Uri,
+        tls: TlsConnector,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let host = url.host().unwrap().trim_matches(['[', ']']);
         let name = ServerName::try_from(host.to_string())?;
         let target = Target {
@@ -291,13 +310,57 @@ impl Backend {
             .as_bytes(),
         )
         .await?;
-        let mut head = [0; 13];
-        conn.read_exact(&mut head).await?;
+        Ok(conn)
+    }
+    // Download up to `size` megabytes through this exit and return the Mbps.
+    // The clock starts once the response headers arrive.
+    pub async fn download(&self, speed: &Speed, tls: TlsConnector) -> Result<f64> {
+        let deadline = Instant::now() + SPEED_TIME * 2;
+        let url = config::probe(&speed.url)?;
+        let conn = timeout_at(deadline, self.get(&url, tls)).await??;
+        // Headers may take 16 KiB at most. The body is limited by size and time.
+        let mut conn = BufReader::new(conn.take(16384));
+        let mut line = String::new();
+        timeout_at(deadline, conn.read_line(&mut line)).await??;
         ensure!(
-            &head == b"HTTP/1.1 204 " || &head == b"HTTP/1.0 204 ",
-            "expected HTTPS 204"
+            line.starts_with("HTTP/1.1 200 ") || line.starts_with("HTTP/1.0 200 "),
+            "expected HTTPS 200"
         );
-        Ok(())
+        while line != "\r\n" {
+            line.clear();
+            let n = timeout_at(deadline, conn.read_line(&mut line)).await??;
+            ensure!(n > 0, "incomplete response headers");
+        }
+        conn.get_mut().set_limit(u64::MAX);
+        let (mut body, mut buf) = (0, vec![0; 65536]);
+        let start = Instant::now();
+        let limit = speed.size as usize * 1_000_000;
+        while body < limit {
+            match timeout_at(deadline.min(start + SPEED_TIME), conn.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => body += n,
+                _ => break,
+            }
+        }
+        ensure!(body >= 65536, "response too short to measure");
+        Ok(body as f64 * 8. / start.elapsed().as_secs_f64() / 1e6)
+    }
+    // Test this exit's download speed whenever its pool selects by speed and a
+    // test is due. One test runs at a time, so tests do not share bandwidth.
+    pub async fn gauge(self: Arc<Self>, pool: Shared, tls: TlsConnector) {
+        loop {
+            sleep(jitter(5)).await;
+            let due = {
+                let p = pool.lock().unwrap();
+                p.find(&self).and_then(|i| p.speed_test(i))
+            };
+            let Some(speed) = due else { continue };
+            let _turn = GAUGE.lock().await;
+            let outcome = self.download(&speed, tls.clone()).await;
+            let mut p = pool.lock().unwrap();
+            if let Some(i) = p.find(&self) {
+                p.measured(i, outcome);
+            }
+        }
     }
     pub async fn monitor(self: Arc<Self>, pool: Shared, urls: Vec<Uri>, tls: TlsConnector) {
         // A managed worker reports when its SOCKS port is open. A permit stored while
