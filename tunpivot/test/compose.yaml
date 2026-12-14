@@ -10,6 +10,8 @@ services:
     command: ["/wirepivot", "serve", "/etc/wirepivot/gateway.toml"]
     volumes: ["${WIREPIVOT_BIN:?}:/wirepivot:ro", "./config:/etc/wirepivot:ro"]
     networks: {proxies: {ipv4_address: 172.30.9.10}, egress: {}}
+    # The remote sidecar reaches the gateway through a host address, as from another machine.
+    ports: ["11080:1080"]
   tunpivot:
     image: ${TUNPIVOT_IMAGE:-tunpivot:test}
     cap_add: [NET_ADMIN]
@@ -25,12 +27,27 @@ services:
     depends_on:
       tunpivot: {condition: service_healthy, restart: true}
     command: ["sh", "-c", "while :; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\nhello\\n' | nc -l -p 8080 >/dev/null; done"]
+  remote:
+    image: ${TUNPIVOT_IMAGE:-tunpivot:test}
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun]
+    environment:
+      WIREPIVOT_PROXY_FILE: /run/secrets/wirepivot_remote
+    secrets: [wirepivot_remote]
+    networks: [lan]
+  remote-app:
+    image: nicolaka/netshoot:v0.13
+    network_mode: service:remote
+    depends_on:
+      remote: {condition: service_healthy, restart: true}
+    command: ["sleep", "infinity"]
   sibling:
     image: nginx:1.27-alpine
     networks: [proxies]
 secrets:
   wirepivot_proxy: {file: ./config/proxy.url}
+  wirepivot_remote: {file: ./config/remote.url}
 networks:
   proxies: {internal: true, ipam: {config: [{subnet: 172.30.9.0/24}]}}
-  lan: {ipam: {config: [{subnet: 172.30.10.0/24}]}}
+  lan: {enable_ipv6: true, ipam: {config: [{subnet: 172.30.10.0/24}, {subnet: "fd30:10::/64"}]}}
   egress: {ipam: {config: [{subnet: 172.30.8.0/24}]}}

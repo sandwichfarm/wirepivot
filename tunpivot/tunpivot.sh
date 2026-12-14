@@ -44,8 +44,8 @@ case $sessions in '' | *[!0-9]*) die "TUNPIVOT_MAX_SESSIONS must be a number" ;;
 [ -c /dev/net/tun ] || die "add the device /dev/net/tun"
 if ! iptables -S OUTPUT >/dev/null 2>&1; then
 	if iptables-legacy -S OUTPUT >/dev/null 2>&1; then
-		ln -sf /sbin/xtables-legacy-multi /usr/local/bin/iptables
-		ln -sf /sbin/xtables-legacy-multi /usr/local/bin/ip6tables
+		ln -sf /usr/sbin/xtables-legacy-multi /usr/local/bin/iptables
+		ln -sf /usr/sbin/xtables-legacy-multi /usr/local/bin/ip6tables
 	else
 		die "cannot change the firewall: add cap_add NET_ADMIN"
 	fi
@@ -54,10 +54,12 @@ fi
 # Fail closed before anything else. Loopback stays open for Docker's resolver.
 iptables -P OUTPUT DROP
 iptables -P FORWARD DROP
-ip6tables -P OUTPUT DROP 2>/dev/null || true
-ip6tables -P FORWARD DROP 2>/dev/null || true
 iptables -A OUTPUT -o lo -j ACCEPT
-ip6tables -A OUTPUT -o lo -j ACCEPT 2>/dev/null || true
+if ! { ip6tables -P OUTPUT DROP && ip6tables -P FORWARD DROP && ip6tables -A OUTPUT -o lo -j ACCEPT; } 2>/dev/null; then
+	# Only a namespace without IPv6 may go on without an IPv6 firewall.
+	[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" = 1 ] ||
+		die "cannot block IPv6: disable it for this container or allow ip6tables"
+fi
 
 # The proxy address is found outside the tunnel: an IPv4 literal, Docker's resolver,
 # or the system resolver once at startup. Later lookups through the tunnel would
@@ -85,7 +87,8 @@ until ip=$(resolve) && [ -n "$ip" ]; do
 done
 
 iptables -A OUTPUT -o tun0 -j ACCEPT
-iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+# Replies to inbound connections. Outbound flows match the proxy or local rules below.
+iptables -A OUTPUT -m connmark --mark $TABLE -j ACCEPT
 iptables -N PROXY
 iptables -A OUTPUT -j PROXY
 iptables -A PROXY -d "$ip" -p tcp --dport "$port" -j ACCEPT
@@ -105,9 +108,21 @@ if [ -n "$gw" ]; then
 	ip route add default via "$gw" dev "$gwdev" table $TABLE
 fi
 
+# The proxy keeps its route outside the tunnel when it is not on an attached network.
+pin() {
+	[ -z "${pinned:-}" ] || ip route del "$pinned/32" 2>/dev/null || true
+	pinned=
+	via=$(ip -4 route get "$1" | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
+	if [ -n "$via" ]; then
+		ip route replace "$1/32" via "$via"
+		pinned=$1
+	fi
+}
+pin "$ip"
+
 # A persistent device keeps the routes while tun2proxy restarts. Packets wait or drop.
 ip tuntap add mode tun dev tun0
-ip addr add 10.0.0.33/24 dev tun0
+ip addr add 10.0.0.33/30 dev tun0
 ip link set tun0 up
 ip route add 0.0.0.0/1 dev tun0
 ip route add 128.0.0.0/1 dev tun0
@@ -121,7 +136,7 @@ cp /etc/resolv.conf "$STATE/resolv.conf"
 	echo 'listen-address=127.0.0.1'
 	echo 'bind-interfaces'
 	echo 'user=root'
-	echo 'server=10.0.0.1'
+	echo 'server=10.0.0.34'
 	if $docker_dns; then echo 'server=//127.0.0.11'; fi
 } >"$STATE/dnsmasq.conf"
 dnsmasq --conf-file="$STATE/dnsmasq.conf" --pid-file="$STATE/dnsmasq.pid"
@@ -148,6 +163,10 @@ while :; do
 		if [ -n "$now" ] && [ "$now" != "$ip" ]; then
 			log "$host moved from $ip to $now"
 			iptables -R PROXY 1 -d "$now" -p tcp --dport "$port" -j ACCEPT
+			# The firewall drops everything else while the tunnel routes are out of the way.
+			ip route del 0.0.0.0/1 dev tun0 && ip route del 128.0.0.0/1 dev tun0
+			pin "$now"
+			ip route add 0.0.0.0/1 dev tun0 && ip route add 128.0.0.0/1 dev tun0
 			ip=$now
 			kill "$child" 2>/dev/null || true
 		fi

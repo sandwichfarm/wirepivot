@@ -14,10 +14,12 @@ password=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
 mkdir -p config
 printf 'lab:%s\n' "$password" >config/clients.auth
 printf 'socks5://lab:%s@wirepivot:1080\n' "$password" >config/proxy.url
+# A host address outside the remote sidecar's network, so its route goes through a gateway.
+printf 'socks5://lab:%s@172.30.8.1:11080\n' "$password" >config/remote.url
 chmod 600 config/clients.auth
 cat >config/gateway.toml <<'EOF'
 listen = "0.0.0.0:1080"
-clients = ["172.30.9.0/24"]
+clients = ["172.30.0.0/16"]
 client_auth = "/etc/wirepivot/clients.auth"
 allow_domains = true
 policy = "round_robin"
@@ -52,14 +54,20 @@ for _ in $(seq 60); do
   sleep 2
 done
 
-# Watch the container's real interfaces (not tun0) for anything that is not lab-internal.
-app sh -c 'for i in $(ls /sys/class/net | grep ^eth); do tcpdump -lni "$i" -Q out "not net 172.30.0.0/16" 2>/dev/null >>/tmp/leaks & done; wait' &
+# Watch the sidecars' real interfaces (not tun0) for anything that is not lab-internal.
+for service in app remote-app; do
+  docker compose exec -T "$service" sh -c 'for i in $(ls /sys/class/net | grep ^eth); do tcpdump -lni "$i" -Q out "not net 172.30.0.0/16" 2>/dev/null >>/tmp/leaks & done; wait' &
+done
 sleep 2
 
 check "HTTPS by name gets a virtual address" '200 198.18.*' code https://example.org
 check "sibling service by name stays local" '200 172.30.9.*' code http://sibling 5
 check "IPv4 literal goes through the tunnel" '301 1.1.1.1' code https://1.1.1.1
-check "IPv6 is blocked" '000*' app curl -6 -s -m 5 -o /dev/null -w '%{http_code}' https://example.org
+check "lan network has IPv6, so the next check means something" '*fd30:10::*' docker compose exec -T remote-app ip -6 addr show scope global
+check "IPv6 literal is blocked" '000*' docker compose exec -T remote-app curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://[2606:4700:4700::1111]/'
+check "IPv6 by name is blocked" '000*' app curl -6 -s -m 5 -o /dev/null -w '%{http_code}' https://example.org
+check "remote sidecar keeps the proxy route outside the tunnel" '*via 172.30.10.1*' docker compose exec -T remote ip -4 route get 172.30.8.1
+check "remote sidecar reaches wirepivot through the host" '200 198.18.*' docker compose exec -T remote-app curl -s -m 15 -o /dev/null -w '%{http_code} %{remote_ip}' https://example.org
 app sh -c 'echo probe | nc -u -w 1 9.9.9.9 123; echo probe | nc -u -w 1 9.9.9.9 443' || true
 check "container is healthy" healthy docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q tunpivot)"
 
@@ -72,9 +80,9 @@ check "nothing answers in the moment after a crash" '000*' code http://1.1.1.1 1
 sleep 4
 check "tunnel recovers by itself" '200 198.18.*' code https://example.org
 
-app pkill tcpdump || true
+for service in app remote-app; do docker compose exec -T "$service" pkill tcpdump || true; done
 sleep 1
-leaks=$(app cat /tmp/leaks)
+leaks=$(app cat /tmp/leaks; docker compose exec -T remote-app cat /tmp/leaks)
 if [[ -z "$leaks" ]]; then pass "no packet left outside the tunnel"; else fail "packets left outside the tunnel:"$'\n'"$leaks"; fi
 
 # Replies to inbound connections from addresses outside the attached networks.

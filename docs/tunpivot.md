@@ -38,7 +38,9 @@ Point tunpivot at the gateway's LAN address. Follow [connect from another device
 
 1. Use the published address in wirepivot-proxy.url, such as `socks5://user:password@192.0.2.10:3128`.
 2. Remove the `proxies` network from the example. tunpivot then uses the default Compose network.
-3. Add the remote host's LAN address to the gateway's `clients` list. Docker on that host sends the sidecar's connections from that address.
+3. Add the remote host's LAN address to the gateway's `clients` list. Docker on that host sends the sidecar's connections from that address, so every sidecar on that host counts as one client.
+
+tunpivot keeps a route to the gateway outside the tunnel through the host's Docker gateway, so the proxy address may be on any network the host can reach.
 
 ## Publish an app's ports
 
@@ -50,6 +52,12 @@ The app shares tunpivot's network, so publish its ports on the tunpivot service.
 ```
 
 Docker cannot publish ports from an internal network such as `proxies`. To publish, also attach tunpivot to an ordinary network.
+
+## Use your own images
+
+Nothing needs to be built into the app image. Any image works behind the sidecar, including one you build yourself. Give it `network_mode: service:tunpivot` in Compose, or `--network container:tunpivot` with docker run. The image keeps its own user and needs no capabilities.
+
+Do not set the app's own proxy settings to wirepivot as well. The sidecar already forwards every connection.
 
 ## Run a single command
 
@@ -73,9 +81,9 @@ docker run --rm --network container:tunpivot curlimages/curl https://am.i.mullva
 
 ## Limits
 
-- **One client per sidecar.** Wirepivot knows clients by address, so all apps behind one sidecar share a label and rules. Give each app its own sidecar, with a fixed `ipv4_address`, to route them separately.
+- **Client identity.** Wirepivot knows clients by address, so all apps behind one sidecar share a label and rules. On the gateway's host, give each app its own sidecar with a fixed `ipv4_address` to route them separately. Sidecars on another host share that host's address.
 - **Restarts.** If the tunpivot container restarts, Docker detaches the apps that share its network. `depends_on` with `restart: true` restarts them under Compose. Inside the container, tunpivot restarts the tunnel by itself and keeps blocking traffic in the meantime.
 - **Placeholder addresses.** A tunnel restart forgets which name each placeholder address stood for. Apps that cache DNS for a long time reconnect after their cache expires.
 - **Gateway address changes.** With Docker's resolver, tunpivot looks up the gateway every few seconds and follows it to a new address. Elsewhere it uses the address found at startup.
 - **TCP only.** Wirepivot does not carry UDP. Games, voice calls, WireGuard and BitTorrent DHT or uTP do not work.
-- **Linux containers.** Docker Desktop works as well. tunpivot does not set up routing for processes outside Docker.
+- **Containers only.** tunpivot routes Linux containers, including under Docker Desktop. It does not route programs running directly on a host. Run them in a container with `--network container:tunpivot` instead.
