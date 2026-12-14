@@ -15,6 +15,7 @@ export const data = {
     policy: "round_robin",
     order: ids,
     disabled: [],
+    default_route: "default",
     tuning: {
       total: 4096,
       limit: 1024,
@@ -32,6 +33,8 @@ export const data = {
       idle: 300,
     },
   },
+  active: [],
+  hits: [48117],
   events: [[now - 3, "Health", "lon-04", "Ready · HTTPS probe passed"]],
   exits: ids.map((id, i) => ({
     state: "Ready",

@@ -6,7 +6,9 @@ import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import { data } from "./fixture.mjs";
 import { zip, profile } from "./zip.mjs";
+import { relays } from "./relays.mjs";
 
+data.mullvad = true;
 // Probe bins ignore stale results and preserve failures in a mixed minute.
 data.exits[1].worker.history.push(
   [data.now - 7200, true],
@@ -30,7 +32,9 @@ await build({
         if (id === resolve("admin/main.js"))
           return instrument.instrumentSync(code, "main.js");
         if (
-          ["Console.vue", "Suggest.vue"].some((f) => id === resolve("admin", f))
+          ["Console.vue", "Suggest.vue", "Mullvad.vue"].some(
+            (f) => id === resolve("admin", f),
+          )
         )
           return code.replace(
             /<script( setup)?>([\s\S]*?)<\/script>/,
@@ -53,8 +57,16 @@ const page = await browser.newPage({ viewport: { width: 1360, height: 940 } });
 page.setDefaultTimeout(4000);
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
+// Vue reports render errors to the console instead of throwing.
+page.on("console", (m) => {
+  if (m.type() === "error" && !m.text().startsWith("Failed to load resource"))
+    errors.push(m.text());
+});
 const click = (name) => page.getByRole("button", { name, exact: true }).click();
 const visible = (text) => page.getByText(text).first().waitFor();
+// Inner tabs of the selected pool, picked by their label.
+const tab = (name) =>
+  page.locator(".pool-tabs button", { hasText: name }).click();
 const fill = (i, value) => page.locator("input").nth(i).fill(String(value));
 // Drops files built in the page, as a file manager would.
 const dropFiles = (files, type = "drop") =>
@@ -83,6 +95,17 @@ const conf = (name, options) => ({
   buffer: Buffer.from(profile(options)),
 });
 let nextError, delay, response;
+let lastRoute,
+  routeResult = null;
+// Enough relays to overflow the pool.
+const mullvadRelays = [
+  ...relays,
+  ...Array.from({ length: 125 }, (_, i) => ({
+    ...relays[9],
+    hostname: "us-nyc-wg-" + (400 + i),
+  })),
+];
+let account, lastMullvad, mvError;
 let lastChange;
 await page.route("**/*", async (route) => {
   const request = route.request();
@@ -102,6 +125,39 @@ await page.route("**/*", async (route) => {
     const status = nextError;
     nextError = null;
     return route.fulfill({ status });
+  }
+  if (path === "/api/route") {
+    lastRoute = request.postDataJSON();
+    return route.fulfill({ json: { rule: routeResult } });
+  }
+  // Status polls must not take an error meant for a Mullvad call.
+  if (mvError && path.startsWith("/api/mullvad/")) {
+    const status = mvError;
+    mvError = null;
+    return route.fulfill({ status });
+  }
+  if (path === "/api/mullvad/relays")
+    return route.fulfill({ json: mullvadRelays });
+  if (path === "/api/mullvad/account") {
+    lastMullvad = request.postDataJSON();
+    return route.fulfill({ json: account });
+  }
+  if (path === "/api/mullvad/import") {
+    const body = (lastMullvad = request.postDataJSON());
+    assert.equal(body.revision, data.policy.revision);
+    for (const x of body.exits)
+      data.exits.push({
+        worker: { ...x, managed: true, count: 0, ms: 0, history: [] },
+        state: "Warming",
+        health: "Warming",
+        web_socks: "127.0.0.1:" + (12000 + data.exits.length),
+        mullvad_device: body.from || body.exits[0].id,
+      });
+    data.policy.order = data.exits.map((e) => e.worker.id);
+    data.policy.revision++;
+    return route.fulfill({
+      json: { ok: true, device: body.account ? "Calm Koala" : null },
+    });
   }
   if (path === "/api/change") {
     lastChange = request.postDataJSON();
@@ -156,6 +212,7 @@ await page.route("**/*", async (route) => {
   if (path === "/api/policy") {
     data.policy = request.postDataJSON();
     data.policy.revision++;
+    data.hits = [...data.policy.rules.map((_, i) => 10 * (i + 1)), 48117];
   }
   return route.fulfill({ json: data });
 });
@@ -268,11 +325,15 @@ try {
   await visible("fra-02 resumed");
   await click("Overview");
   await page.locator(".policyLink").click();
-  for (const i of [1, 2, 3]) await page.getByRole("switch").nth(i).click();
+  await tab("Exits");
+  const enable = (id) =>
+    page.getByRole("switch", { name: "Enable " + id }).click();
+  for (const id of ["fra-02", "hel-03", "lon-04"]) await enable(id);
   await visible("Keep at least one ready");
-  await page.getByRole("switch").first().click();
+  await enable("ams-01");
   await visible("Enable at least one");
   await click("Discard");
+  await tab("Rotation");
   const policy = (i) => page.locator(".choices > button").nth(i).click();
   const range = async (min, max) => {
     await page.getByLabel("Shortest", { exact: true }).fill(min);
@@ -300,12 +361,15 @@ try {
   await policy(1);
   await page.getByRole("switch", { name: "Rotate on a schedule" }).click();
   await range("10m", "1d1h1m5s");
+  await tab("Exits");
   await click("Move fra-02 up");
   await page.getByRole("switch", { name: "Enable lon-04" }).click();
-  await click("Warm pool");
+  await tab("Warm pool");
   await page.getByLabel("Max warm exits").fill("2");
   await page.getByRole("switch", { name: "Replace degraded exits" }).click();
+  await tab("Exits");
   await visible("Cold standby");
+  await click("Configuration");
   await click("Health & limits");
   await fill(0, 0);
   await visible("positive whole");
@@ -377,7 +441,8 @@ try {
   await visible("when no healthy exit is left");
   await page.locator(".side").nth(6).click();
   await visible("Cold standby");
-  await click("Configuration");
+  await click("Pools");
+  await tab("Exits");
   await visible("11 exits · 5 warm");
   await click("Cold 6");
   await visible("paris-01");
@@ -409,6 +474,241 @@ try {
   data.policy.revision = 48;
   await page.clock.fastForward(5100);
   await visible("Revision 48");
+
+  // Pools and rules: group exits, route by rules and test destinations.
+  const flat = structuredClone(data.policy);
+  const side = (name) => page.locator(".side", { hasText: name }).click();
+  const target = (name) =>
+    page.locator(".targets button", { hasText: name }).click();
+  const pick = (name) =>
+    page.locator(".picklist button", { hasText: name }).click();
+  const chip = async (label, value) => {
+    await page.getByLabel(label, { exact: true }).fill(value);
+    await page.keyboard.press("Enter");
+  };
+  const ruleName = page.getByLabel("Name", { exact: true });
+  const poolName = page.getByLabel("Pool name");
+  const deleteButton = page.getByRole("button", {
+    name: "Delete",
+    exact: true,
+  });
+  const defaultRoute = page.getByLabel("Default route", { exact: true });
+  await click("Rules");
+  await visible("Group exits into pools");
+  await page.locator(".rule.def", { hasText: "Round robin" }).waitFor();
+  await visible("48,117");
+  await page.getByLabel("Destination", { exact: true }).fill("example.com");
+  await click("Test");
+  await visible("No rule matches");
+  assert.equal(lastRoute.client, null);
+  assert.deepEqual(lastRoute.policy.pools, []);
+  await click("Add rule");
+  await ruleName.fill("  ");
+  await click("Done");
+  await visible("Give each rule a name.");
+  await page.getByRole("button", { name: /^Edit\s*$/ }).click();
+  await visible("Edit rule 1");
+  assert.equal(
+    await page.locator(".targets button", { hasText: "A pool" }).count(),
+    0,
+  );
+  await target("One exit");
+  await pick("fra-02");
+  await page.getByRole("radio").nth(1).check();
+  await ruleName.fill("Pinned");
+  await click("Done");
+  await visible("If down: default route");
+  routeResult = 0;
+  await page.getByLabel("Client IP").fill("10.0.0.1");
+  await click("Test");
+  await visible("Rule 1 · Pinned");
+  assert.equal(lastRoute.client, "10.0.0.1");
+  nextError = 422;
+  await click("Test");
+  await visible("Check the destination, port and client IP");
+  // The first pool takes every exit and becomes the default route.
+  await click("Create a pool");
+  await poolName.press("Escape");
+  await visible("4 exits · Round robin");
+  await tab("Exits");
+  await click("New pool");
+  await poolName.fill("New pool");
+  await visible("Another pool has this name");
+  await poolName.fill("Tor");
+  await click("Save name");
+  await visible("No exits in this pool yet.");
+  await click("New pool");
+  await poolName.press("Escape");
+  await visible("New pool 2");
+  await deleteButton.click();
+  assert.equal(await page.locator(".side").count(), 2);
+  await side("New pool");
+  assert.ok(await deleteButton.isDisabled());
+  await click("Rename");
+  await poolName.fill("Clearnet");
+  await click("Save name");
+  await page.getByLabel("Move lon-04 to another pool").selectOption("1");
+  await side("Tor");
+  await page.getByLabel("Move an exit here").selectOption("2");
+  await visible("hel-03");
+  await tab("Rotation");
+  await policy(1);
+  await page.getByRole("switch", { name: "Rotate on a schedule" }).click();
+  await range("5m", "20m");
+  await tab("Warm pool");
+  await page.getByLabel("Max warm exits").fill("1");
+  await tab("Exits");
+  await visible("Cold standby");
+  await tab("Health checks");
+  await chip("Health check targets", "check.example.org:443");
+  await page.getByLabel("Probe timeout").fill("9");
+  await visible("Tor: The probe timeout must be shorter");
+  await page.getByLabel("Probe timeout").fill("2");
+  await page.getByLabel("Degraded above").fill("800");
+  await click("New pool");
+  await poolName.fill("Spare");
+  await click("Save name");
+  // Rules send to pools, single exits, the default route or nowhere.
+  await click("Rules");
+  await click("Add rule");
+  await pick("Tor");
+  await chip("Destinations", "*.onion");
+  await chip("Ports", "80");
+  await chip("Clients", "10.0.0.0/8");
+  await chip("Countries", "NL");
+  await page.getByRole("radio").nth(1).check();
+  await ruleName.fill("Onion");
+  await page.locator(".edfoot select").selectOption("0");
+  await click("Done");
+  await visible("If down: default route");
+  await click("Edit Pinned");
+  for (const t of ["A pool", "Default route", "Block", "One exit"])
+    await target(t);
+  await click("Cancel");
+  await click("Edit Onion");
+  await page.getByRole("switch", { name: "Rule on" }).click();
+  await click("Done");
+  await visible("Onion · Off");
+  await click("Move Onion down");
+  await click("Move Onion up");
+  await click("Pools");
+  await side("Tor");
+  await visible("Rule 1");
+  assert.ok(await deleteButton.isDisabled());
+  await click("Rename");
+  await poolName.fill("Tor exits");
+  await click("Save name");
+  await click("Rules");
+  await visible("Tor exits");
+  await defaultRoute.selectOption("-1");
+  await page.locator(".rule.def .fb", { hasText: "—" }).waitFor();
+  await defaultRoute.selectOption("2");
+  await click("Pools");
+  await side("Spare");
+  assert.ok(await deleteButton.isDisabled());
+  await click("Rules");
+  await defaultRoute.selectOption("0");
+  // A rule left pointing at a deleted pool is caught before review.
+  await click("Add rule");
+  await pick("Spare");
+  await ruleName.fill("Temp");
+  await click("Pools");
+  await side("Spare");
+  await deleteButton.click();
+  await click("Rules");
+  await click("Done");
+  await visible("Rule 3 sends to a pool that no longer exists.");
+  await click("Edit Temp");
+  await click("Delete rule");
+  await click("Pools");
+  await click("New pool");
+  await poolName.fill("Spare");
+  await click("Save name");
+  await click("Rules");
+  routeResult = null;
+  await click("Test");
+  await page.locator(".verdict", { hasText: "Clearnet" }).waitFor();
+  await click("Review changes");
+  for (const t of [
+    "New pool Clearnet",
+    "New pool Tor exits",
+    "New pool Spare",
+    "Rule 2",
+    "Random, 5m–20m · warm 1 · checks 5s/2s/2/2/800 · check.example.org:443",
+  ])
+    await visible(t);
+  data.active = ["lon-04"];
+  await click("Apply revision 49");
+  await visible("Revision 49 applied");
+  assert.deepEqual(
+    data.policy.pools.map((p) => [p.name, p.exits]),
+    [
+      ["Clearnet", ["ams-01", "fra-02"]],
+      ["Tor exits", ["lon-04", "hel-03"]],
+      ["Spare", []],
+    ],
+  );
+  assert.deepEqual(data.policy.default_route, { pool: "Clearnet" });
+  assert.deepEqual(data.policy.rules[0].to, { pool: "Tor exits" });
+  assert.equal(data.policy.pools[1].rotation.min, 300);
+  await visible("Exits by pool");
+  await visible("3 pools · 2 rules");
+  await visible("Unused");
+  await visible("Active");
+  // Hits belong to applied rules. An edited rule shows none.
+  await click("Rules");
+  await page.locator(".hits", { hasText: "20" }).waitFor();
+  await click("Edit Pinned");
+  await ruleName.fill("Pinned exit");
+  await target("Default route");
+  await click("Done");
+  await page.locator(".hits", { hasText: "—" }).waitFor();
+  await click("Pools");
+  await side("Tor exits");
+  await tab("Exits");
+  await visible("Active");
+  await tab("Rotation");
+  await policy(2);
+  await tab("Exits");
+  await page.getByLabel("Move hel-03 to another pool").selectOption("0");
+  await side("Spare");
+  await deleteButton.click();
+  await click("Review changes");
+  for (const t of [
+    "Pool Tor exits",
+    "Members of Tor exits",
+    "Removed pool Spare",
+    "Pinned exit: anything → Default route",
+  ])
+    await visible(t);
+  await click("Discard");
+  // Deleting the last pool returns every exit to one rotation.
+  await click("Rules");
+  for (const name of ["Onion", "Pinned"]) {
+    await click("Edit " + name);
+    await click("Delete rule");
+  }
+  await click("Pools");
+  await side("Spare");
+  await deleteButton.click();
+  await side("Tor exits");
+  for (const id of ["lon-04", "hel-03"])
+    await page.getByLabel("Move " + id + " to another pool").selectOption("0");
+  await deleteButton.click();
+  await deleteButton.click();
+  await visible("All exits");
+  await tab("Health checks");
+  await click("Edit them under Health & limits");
+  await visible("Tunnel health");
+  await click("Review changes");
+  await visible("Removed pool Clearnet");
+  await visible("Default routeClearnetAll exits");
+  await click("Discard");
+  data.policy = { ...flat, revision: data.policy.revision + 1 };
+  data.hits = [48117];
+  data.active = [];
+  await page.clock.fastForward(5100);
+  await visible("Revision 50");
   for (const status of [200, 403]) {
     delay = true;
     const pending = page.waitForRequest("**/api/status");
@@ -692,6 +992,165 @@ try {
   assert.equal(await dialog.count(), 0);
   await choose("Import profiles", [conf("again.conf", { key: "k7" })]);
   await page.getByRole("button", { name: "Cancel" }).click();
+  // Mullvad: browse relays, select with mouse and keyboard, and add exits.
+  const mv = page.getByRole("dialog");
+  const showing = (text) => mv.getByText(text).waitFor();
+  const row = (host) => mv.getByRole("row").filter({ hasText: host });
+  const add = (n) =>
+    mv.getByRole("button", { name: n === 1 ? "Add 1 exit" : `Add ${n} exits` });
+  mvError = 502;
+  await click("Browse Mullvad");
+  await visible("Mullvad could not be reached");
+  await mv.getByRole("button", { name: "Try again" }).click();
+  await showing("Showing 134 of 135");
+  assert.equal(await mv.getByLabel("Exit whose key to reuse").count(), 0);
+  // Filters
+  await mv.getByLabel("Search relays").fill("zurich");
+  await showing("Showing 1 of 135");
+  await mv.getByLabel("Search relays").fill("");
+  await mv.getByLabel("Country", { exact: true }).fill("Swed");
+  await page.keyboard.press("Enter");
+  await showing("Showing 3 of 135");
+  await mv.getByLabel("City", { exact: true }).fill("Stock");
+  await page.keyboard.press("Enter");
+  await mv.getByLabel("Provider").selectOption("31173");
+  await showing("Showing 2 of 135");
+  await mv.getByRole("button", { name: "Rented" }).click();
+  await showing("No relays match these filters.");
+  await page.keyboard.press("Tab");
+  await mv.getByRole("grid").press("ArrowDown");
+  await mv.getByRole("button", { name: "Reset filters" }).last().click();
+  for (const name of ["DAITA", "10 Gbps+", "Hide added"])
+    await mv.getByLabel(name).check();
+  await showing("Showing 2 of 135");
+  await mv.getByRole("button", { name: "Reset filters" }).click();
+  await mv.getByRole("button", { name: "Mullvad-owned" }).click();
+  await mv.getByRole("button", { name: "All", exact: true }).click();
+  await mv.getByLabel("Online only").uncheck();
+  // An offline relay cannot be chosen.
+  await row("se-mma-wg-111").click({ force: true });
+  await showing("0 selected");
+  await mv.getByLabel("Online only").check();
+  // Mouse: click, Shift-click for a range, and the header checkbox.
+  await row("de-ber-wg-001").click();
+  await row("nl-ams-wg-002").click({ modifiers: ["Shift"] });
+  await showing("4 selected");
+  await row("de-fra-wg-001").click();
+  await row("de-ber-wg-001").click({ modifiers: ["Shift"] });
+  await showing("2 selected");
+  await mv.getByLabel("Select every relay shown").check();
+  await showing("134 selected");
+  await mv.getByLabel("Select every relay shown").uncheck();
+  await showing("0 selected");
+  await mv.getByRole("button", { name: "Select all shown" }).click();
+  await mv.getByRole("button", { name: "Clear" }).click();
+  await mv.getByRole("button", { name: "One per city" }).click();
+  await showing("7 selected");
+  await mv.getByRole("button", { name: "Invert" }).click();
+  await showing("127 selected");
+  await visible("The pool has room for");
+  await mv.getByRole("button", { name: "Clear" }).click();
+  // Keyboard: arrows move, Space toggles, Shift extends, Ctrl or Cmd+A.
+  const grid = mv.getByRole("grid");
+  await grid.focus();
+  for (const key of ["Space", "ArrowDown", "Shift+ArrowDown", "ArrowUp"])
+    await grid.press(key);
+  await showing("3 selected");
+  await grid.press("Shift+ArrowDown");
+  await grid.press("Shift+Space");
+  await showing("2 selected");
+  for (const key of ["Control+a", "x", "a"]) await grid.press(key);
+  await showing("134 selected");
+  await mv.getByRole("button", { name: "Clear" }).click();
+  await grid.press("Meta+a");
+  await showing("134 selected");
+  await mv.getByLabel("Search relays").fill("stockholm");
+  await showing("(132 more hidden by filters)");
+  await mv.getByLabel("Selected only").check();
+  await mv.getByLabel("Selected only").uncheck();
+  await mv.getByRole("button", { name: "Clear" }).click();
+  await mv.getByLabel("Search relays").fill("");
+  // Sorting
+  await mv.getByRole("button", { name: "Relay" }).click();
+  await mv.getByRole("button", { name: "Relay" }).click();
+  assert.equal(
+    await mv.locator(".relay:not(.head) code").first().innerText(),
+    "us-nyc-wg-524",
+  );
+  await mv.getByRole("button", { name: "Speed" }).click();
+  // Account: checked against Mullvad, kept only in this dialog.
+  await row("de-ber-wg-001").click();
+  await row("de-fra-wg-005").click();
+  assert.ok(await add(2).isDisabled());
+  const number = mv.getByLabel("Mullvad account number");
+  await number.fill("1234");
+  assert.ok(await mv.getByRole("button", { name: "Check" }).isDisabled());
+  await number.fill("1234 5678 9012 3456");
+  await mv.getByRole("button", { name: "Show account number" }).click();
+  await mv.getByRole("button", { name: "Hide account number" }).click();
+  mvError = 412;
+  await mv.getByRole("button", { name: "Check" }).click();
+  await showing("Mullvad does not recognise that account number.");
+  account = {
+    expiry: "2999-01-01T00:00:00+00:00",
+    max_devices: 5,
+    devices: ["a", "b", "c", "d", "e"],
+  };
+  await mv.getByRole("button", { name: "Check" }).click();
+  await showing("5 of 5 devices used");
+  assert.ok(await add(2).isDisabled());
+  assert.deepEqual(lastMullvad, { account: "1234567890123456" });
+  account = { ...account, devices: ["a"] };
+  await number.press("Enter");
+  await showing("1 of 5 devices used");
+  await number.fill("1234 5678 9012 345");
+  assert.equal(await mv.getByText("devices used").count(), 0);
+  // An incomplete number is not checked.
+  await number.press("Enter");
+  assert.equal(await mv.getByText("devices used").count(), 0);
+  await number.fill("1234 5678 9012 3456");
+  for (const status of [422, 500]) {
+    mvError = status;
+    await add(2).click();
+  }
+  await showing("Request failed. Check the gateway.");
+  await add(2).click();
+  await visible("Added 2 Mullvad exits with the new device Calm Koala.");
+  assert.equal(await mv.count(), 0);
+  assert.equal(lastMullvad.account, "1234567890123456");
+  assert.equal(lastMullvad.from, undefined);
+  // Nothing about the account is kept in the browser.
+  assert.deepEqual(
+    await page.evaluate(() => [
+      localStorage.length,
+      sessionStorage.length,
+      document.cookie,
+      location.href,
+      document.body.innerHTML.includes("1234"),
+    ]),
+    [0, 0, "", "http://127.0.0.1/", false],
+  );
+  // The new exits' key can be reused without an account number.
+  await click("Browse Mullvad");
+  await showing("Showing 134 of 135");
+  assert.equal(await number.inputValue(), "");
+  await row("de-ber-wg-001").click({ force: true });
+  await showing("0 selected");
+  await row("se-got-wg-101").click();
+  await add(1).click();
+  await visible("Added 1 Mullvad exit.");
+  assert.equal(lastMullvad.from, "de-fra-wg-005");
+  assert.equal(lastMullvad.account, undefined);
+  await click("Browse Mullvad");
+  await number.focus();
+  await mv.getByLabel("Exit whose key to reuse").focus();
+  await page.keyboard.press("Escape");
+  assert.equal(await mv.count(), 0);
+  await click("Browse Mullvad");
+  await mv.getByRole("button", { name: "Cancel" }).click();
+  await click("Browse Mullvad");
+  await mv.getByRole("button", { name: "Close" }).click();
+  assert.equal(await mv.count(), 0);
   // Only the exits page takes drops.
   await click("Overview");
   await dropFiles([["x.conf", "x"]], "dragover");
@@ -707,6 +1166,7 @@ try {
   );
   assert.deepEqual(map.files().sort(), [
     "Console.vue",
+    "Mullvad.vue",
     "Suggest.vue",
     "main.js",
   ]);

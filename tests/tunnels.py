@@ -22,6 +22,7 @@ BIN = os.environ.get("WIREPIVOT", "target/debug/wirepivot")
 HOST = "127.0.0.1"
 IP = "10.88.0.1"
 TOKEN = "sample-local-admin-token-for-testing-only"
+ACCOUNT = "1234567890123456"
 
 
 def port(kind=socket.SOCK_STREAM):
@@ -76,7 +77,7 @@ def issue(tmp):
         "leaf.csr",
     )
     (tmp / "extensions").write_text(
-        "subjectAltName=IP:" + IP + "\nextendedKeyUsage=serverAuth\n"
+        f"subjectAltName=IP:{IP},IP:{HOST}\nextendedKeyUsage=serverAuth\n"
     )
     run(
         "x509",
@@ -131,6 +132,71 @@ class Origin(socketserver.StreamRequestHandler):
                 self.wfile.write(self.server.label + data)
 
 
+def reply(status, body=None, head=""):
+    data = b"" if body is None else json.dumps(body).encode()
+    return (
+        f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{head}"
+        f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n"
+    ).encode() + data
+
+
+def relay(host, n, **extra):
+    return {"hostname": host, "type": "wireguard", "country_code": host[:2],
+            "country_name": "Lab", "city_code": host[3:6], "city_name": "Lab City",
+            "provider": "Lab", "owned": True, "active": True, "daita": False,
+            "network_port_speed": 10, "ipv4_addr_in": f"192.0.2.{n}",
+            "pubkey": base64.b64encode(bytes([n]) * 32).decode(), **extra}
+
+
+class Mullvad(socketserver.StreamRequestHandler):
+    """Stands in for api.mullvad.net. Tests queue raw replies in `script`."""
+
+    def handle(self):
+        srv = self.server
+        with srv.tls.wrap_socket(self.connection, server_side=True) as conn:
+            conn.settimeout(4)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += conn.recv(4096)
+            head, body = data.split(b"\r\n\r\n", 1)
+            lines = head.decode().split("\r\n")
+            method, path, _ = lines[0].split(" ")
+            headers = {k.lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:])}
+            while len(body) < int(headers["content-length"]):
+                body += conn.recv(4096)
+            srv.seen.append((method, path, headers.get("authorization"), body.decode()))
+            parts = srv.script.pop(0) if srv.script else self.default(method, path, body)
+            for part in parts if isinstance(parts, list) else [parts]:
+                conn.sendall(part)
+                time.sleep(0.05)
+
+    def default(self, method, path, body):
+        if path == "/www/relays/wireguard/":
+            return reply(200, [
+                relay("se-sto-wg-001", 1, owned=False, active=False, daita=True),
+                relay("de-fra-wg-005", 2),
+                relay("nl-ams-wg-002", 3),
+                relay("se-sto-ovpn-001", 4, type="openvpn"),
+                relay("Bad Host", 5),
+                relay("xx-bad-wg-001", 6, pubkey="short"),
+                relay("xx-bad-wg-002", 7, ipv4_addr_in="2001:db8::1"),
+            ])
+        if path == "/auth/v1/token":
+            if json.loads(body)["account_number"] != ACCOUNT:
+                return reply(400, {"code": "INVALID_ACCOUNT", "error": "Bad account"})
+            return reply(200, {"access_token": "lab-access-token", "expiry": "2999-01-01T00:00:00Z"})
+        if path == "/accounts/v1/accounts/me":
+            return reply(200, {"id": "x", "expiry": "2999-01-01T00:00:00+00:00", "max_devices": 5})
+        if path == "/accounts/v1/devices" and method == "GET":
+            return reply(200, [{"name": "Calm Koala"}, {"id": "nameless"}])
+        if path == "/accounts/v1/devices":
+            return reply(201, {"id": "dev-1", "name": "Brave Otter",
+                               "pubkey": json.loads(body)["pubkey"],
+                               "ipv4_address": "10.64.0.2/32",
+                               "ipv6_address": "fc00:bbbb:bbbb:bb01::2/128"})
+        return reply(204)
+
+
 def until(check, timeout=22):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -176,6 +242,9 @@ def preflight(tmp):
         ]:
             cfg.write_text(config)
             rejects("serve", cfg)
+        for api in ["http://api.example/", "/relative", "not a uri", "https://user@api.example"]:
+            cfg.write_text(base + admin + f'mullvad_api="{api}"\n' + exit1)
+            rejects("check", cfg)
         (tmp / "token").unlink()
         cfg.write_text(base + admin + exit1)
         rejects("check", cfg)
@@ -252,6 +321,12 @@ auth_file="{auth}"
 def exercise(tmp, stack):
     ctx, ca = issue(tmp)
     proxy, api = port(), port()
+    mullvad = TestServer((HOST, 0), Mullvad)
+    mullvad.tls, mullvad.script, mullvad.seen = ctx, [], []
+    stack.callback(mullvad.server_close)
+    stack.callback(mullvad.shutdown)
+    threading.Thread(target=mullvad.serve_forever, daemon=True).start()
+    mullvad_api = f'mullvad_api = "https://{HOST}:{mullvad.server_address[1]}"\n'
     token = tmp / "token"
     token.write_text(TOKEN)
     cfg = tmp / "wirepivot.toml"
@@ -270,7 +345,7 @@ timeout = 1
 listen = "{HOST}:{api}"
 token_file = "{token}"
 state_file = "{tmp}/state.json"
-'''
+''' + mullvad_api
     servers = []
 
     def launch(*args):
@@ -410,6 +485,15 @@ wg_config="{client}"
     request("change", {"action": "probe", "id": "a"})
     request("change", {"action": "probe"})
     request("policy", dict(request()["policy"], disabled=["a", "b"]), 422)
+    # The rule tester checks a draft policy without sending anything.
+    draft = dict(
+        request()["policy"],
+        rules=[dict(name="Onions", hosts=["*.onion"], to="block")],
+    )
+    probe_route = dict(policy=draft, host="x.onion", port=80, client=None)
+    assert request("route", probe_route)["rule"] == 0
+    assert request("route", dict(probe_route, host="example.org"))["rule"] is None
+    request("route", dict(probe_route, policy=dict(draft, default_route="block")), 422)
     print("both tunnels ready", flush=True)
     request(token="invalid", code=401)
     if os.environ.get("TEST_BROWSER"):
@@ -463,7 +547,7 @@ wg_config="{client}"
     request("change", {"action": "resume", "id": "b"})
     request("change", {"action": "drain", "id": "a"})
     assert once() == b"b"
-    assert request()["active"] == "b"
+    assert request()["active"] == ["b"]
     s.sendall(b"still open\n")
     assert f.readline() == b"astill open\n"
     s.close()
@@ -701,6 +785,93 @@ wg_config="{client}"
     assert managed["socks"] not in assigned
     for name in ("mullvad-a", "mullvad-b"):
         edit("remove", id=name)
+    # Mullvad: the gateway relays the public list, checks accounts and writes
+    # profiles. Account numbers and device keys never reach the browser or disk.
+    relays = request("mullvad/relays")
+    assert [r["hostname"] for r in relays] == ["se-sto-wg-001", "de-fra-wg-005", "nl-ams-wg-002"]
+    assert relays[0] == {"hostname": "se-sto-wg-001", "country_code": "se", "country_name": "Lab",
+                         "city_code": "sto", "city_name": "Lab City", "provider": "Lab",
+                         "owned": False, "active": False, "daita": True, "speed": 10,
+                         "ipv4": "192.0.2.1", "pubkey": base64.b64encode(bytes([1]) * 32).decode()}
+    assert request("mullvad/account", {"account": ACCOUNT}) == {
+        "expiry": "2999-01-01T00:00:00+00:00", "max_devices": 5, "devices": ["Calm Koala"]}
+    assert mullvad.seen[-1][2] == "Bearer lab-access-token"
+    request("mullvad/account", {"account": "1234"}, 400)
+    request("mullvad/account", {"account": ACCOUNT, "extra": 1}, 400)
+    request("mullvad/account", {"account": "0000000000000000"}, 412)
+    picks = [dict(id=r["hostname"], city=r["city_name"], country=r["country_code"],
+                  pubkey=r["pubkey"], ipv4=r["ipv4"]) for r in relays]
+
+    def mv_import(code=200, **body):
+        body = {"revision": request()["policy"]["revision"], "exits": picks[:2], **body}
+        return request("mullvad/import", body, code)
+
+    def deleted():
+        return sum(1 for m, p, *_ in mullvad.seen if m == "DELETE" and p == "/accounts/v1/devices/dev-1")
+
+    mv_import(400)
+    mv_import(400, account=ACCOUNT, **{"from": "tunnel"})
+    mv_import(422, **{"from": "tunnel"})
+    mv_import(422, **{"from": "absent"})
+    mv_import(422, account=ACCOUNT, exits=[])
+    mv_import(412, account="0000000000000000")
+    assert deleted() == 0 and not any(m == "POST" and p == "/accounts/v1/devices" for m, p, *_ in mullvad.seen)
+    # A device registered for exits that are then refused is removed again.
+    mv_import(422, account=ACCOUNT, exits=[dict(picks[0], pubkey="bad")])
+    mv_import(422, account=ACCOUNT, exits=[dict(picks[0], id="tunnel")])
+    mv_import(409, account=ACCOUNT, revision=1)
+    assert deleted() == 3
+    revision = request()["policy"]["revision"]
+    assert mv_import(account=ACCOUNT) == {"ok": True, "device": "Brave Otter"}
+    registered = next(json.loads(b) for m, p, _, b in mullvad.seen if m == "POST" and p == "/accounts/v1/devices")
+    assert registered["hijack_dns"] is False and len(base64.b64decode(registered["pubkey"])) == 32
+    added = {e["worker"]["id"]: e for e in request()["exits"]}
+    assert request()["policy"]["revision"] == revision + 1
+    assert added["de-fra-wg-005"]["mullvad_device"] == "se-sto-wg-001"
+    assert added["de-fra-wg-005"]["worker"]["country"] == "de"
+    assert added["tunnel"]["mullvad_device"] is None
+    # Reusing an exit's key registers nothing and needs no account.
+    posts = len(mullvad.seen)
+    assert mv_import(exits=picks[2:], **{"from": "de-fra-wg-005"}) == {"ok": True, "device": None}
+    assert len(mullvad.seen) == posts
+    mv_import(422, exits=picks[2:], **{"from": "se-sto-wg-001"})
+    assert next(e for e in request()["exits"] if e["worker"]["id"] == "nl-ams-wg-002")["mullvad_device"] == "se-sto-wg-001"
+    saved = state.read_text()
+    assert ACCOUNT not in saved and "lab-access-token" not in saved and "DNS = 10.64.0.1" in saved
+    assert "PrivateKey" not in json.dumps(request()) and ACCOUNT not in json.dumps(request())
+    for name in ("se-sto-wg-001", "de-fra-wg-005", "nl-ams-wg-002"):
+        edit("remove", id=name)
+    # Mullvad's errors map to fixed statuses and its text is never forwarded.
+    bad = lambda status, body=None, head="": reply(status, body, head)
+    full = bad(400, {"code": "MAX_DEVICES_REACHED", "detail": "secret detail"})
+    for script, path, body, code in [
+        ([bad(429, {"code": "THROTTLED"})], "account", {"account": ACCOUNT}, 429),
+        ([bad(200, {})], "account", {"account": ACCOUNT}, 502),
+        ([bad(200, {"access_token": "t"}), bad(500)], "account", {"account": ACCOUNT}, 502),
+        ([bad(200, {"access_token": "t"}), bad(200, {}), bad(200, {})], "account", {"account": ACCOUNT}, 502),
+        ([bad(200, {"access_token": "t"}), full], "import", {"account": ACCOUNT}, 507),
+        ([bad(200, {"access_token": "t"}), bad(201, {"id": "d", "ipv4_address": "x"})], "import", {"account": ACCOUNT}, 502),
+        ([bad(200, {"access_token": "t"}), bad(201, {"id": "a/b", "ipv4_address": "10.64.0.2/32",
+                                                      "ipv6_address": "fc00::2/128"})], "import", {"account": ACCOUNT}, 502),
+        ([bad(200, {}, "Transfer-Encoding: chunked\r\n")], "relays", None, 502),
+        ([b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n[]"], "relays", None, 502),
+        ([b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n"], "relays", None, 502),
+        ([b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"], "relays", None, 502),
+        ([b"HTTP/1.1 200 OK\r\nX: " + b"y" * 70000], "relays", None, 502),
+        ([b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{x}"], "relays", None, 502),
+        ([bad(200, {"not": "a list"})], "relays", None, 502),
+        ([b"garbage\r\n\r\n"], "relays", None, 502),
+    ]:
+        mullvad.script[:] = script
+        if path == "import":
+            body = {"revision": request()["policy"]["revision"], "exits": picks[:1], **body}
+        result = request("mullvad/" + path, body, code)
+        assert result is None, result
+    # A body sent in pieces is read to its length.
+    piece = reply(200, [])
+    mullvad.script[:] = [[piece[:-1], piece[-1:]]]
+    assert request("mullvad/relays") == []
+    print("Mullvad relay list, accounts, device registration and key reuse passed")
     stop(service)
     startup = bootstrap + f'[[exits]]\nid="fixed"\nsocks="{HOST}:{port()}"\n'
     cfg.write_text(startup)
@@ -723,11 +894,15 @@ wg_config="{client}"
         result = sp.run([BIN, "check", cfg], env=dict(env, WIREPIVOT_EXITS=value), capture_output=True)
         assert result.returncode == 1 and value.encode() not in result.stderr
     env["WIREPIVOT_EXITS"] = json.dumps([{"id":"fixed", "socks":f"{HOST}:{port()}"}])
-    cfg.write_text(bootstrap)
+    # An empty Mullvad API address turns the relay browser off.
+    cfg.write_text(bootstrap.replace(mullvad_api, 'mullvad_api = ""\n'))
     service = sp.Popen([BIN, "serve", cfg], env=env)
     stack.callback(stop, service)
     until(lambda: not request()["web_exits"])
     assert request()["policy"]["order"] == ["fixed"]
+    assert request()["mullvad"] is False
+    request("mullvad/relays", code=404)
+    request("mullvad/account", {"account": ACCOUNT}, 404)
     edit("remove", 403, id="external")
     stop(service)
     cfg.write_text(bootstrap)

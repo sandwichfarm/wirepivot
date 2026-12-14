@@ -8,7 +8,7 @@
     "site": "vite build site && npm run docs",
     "test": "node --test tests/site.test.mjs tests/publish.test.mjs",
     "test:admin": "node tests/admin-coverage.mjs",
-    "test:parser": "node --test --experimental-test-coverage --test-coverage-include=admin/wg.js --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 tests/wg.test.mjs"
+    "test:parser": "node --test --experimental-test-coverage --test-coverage-include=admin/wg.js --test-coverage-include=admin/mullvad.js --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 tests/wg.test.mjs tests/mullvad.test.mjs"
   },
   "devDependencies": {
     "@fontsource-variable/ibm-plex-sans": "^5.3.1",

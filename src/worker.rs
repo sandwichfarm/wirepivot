@@ -2,6 +2,7 @@ use crate::{
     config::{self, Settings},
     pool::Shared,
     protocol::{self, Target},
+    rules::Probe,
 };
 use anyhow::{Result, ensure};
 use axum::http::Uri;
@@ -259,6 +260,17 @@ impl Backend {
             delay = (delay * 2).min(60);
         }
     }
+    async fn check(&self, probe: &Probe, tls: TlsConnector) -> Result<()> {
+        match probe {
+            Probe::Https(url) => self.test(url, tls).await,
+            Probe::Connect(target) => {
+                let (_, code) =
+                    protocol::connect(&self.endpoint, self.auth.as_deref(), target).await?;
+                ensure!(code == 0, "probe rejected");
+                Ok(())
+            }
+        }
+    }
     async fn test(&self, url: &Uri, tls: TlsConnector) -> Result<()> {
         let host = url.host().unwrap().trim_matches(['[', ']']);
         let name = ServerName::try_from(host.to_string())?;
@@ -295,16 +307,21 @@ impl Backend {
             let _ = timeout(Duration::from_secs(10), self.listening()).await;
         }
         loop {
-            let (generation, t) = {
+            // A pool may have its own probes and thresholds.
+            let (generation, t, custom) = {
                 let p = pool.lock().unwrap();
-                let generation = p.find(&self).map_or(0, |i| p.workers[i].generation);
-                (generation, p.policy.tuning.clone())
+                match p.find(&self) {
+                    Some(i) => (p.workers[i].generation, p.tuning(i).clone(), p.probes(i)),
+                    None => (0, p.policy.tuning.clone(), None),
+                }
             };
+            let pool_probes = custom.is_some();
+            let probes = custom.unwrap_or_else(|| urls.iter().cloned().map(Probe::Https).collect());
             let mut pending = JoinSet::new();
             let start = Instant::now();
-            for url in &urls {
-                let (b, url, c) = (self.clone(), url.clone(), tls.clone());
-                pending.spawn(async move { b.test(&url, c).await });
+            for probe in probes {
+                let (b, c) = (self.clone(), tls.clone());
+                pending.spawn(async move { b.check(&probe, c).await });
             }
             let success = timeout(Duration::from_secs(t.timeout), async {
                 while let Some(out) = pending.join_next().await {
@@ -325,10 +342,11 @@ impl Backend {
                         i,
                         generation,
                         success.then(|| start.elapsed().as_millis() as u64),
-                        if success {
-                            "HTTPS probe passed"
-                        } else {
-                            "HTTPS probe failed"
+                        match (pool_probes, success) {
+                            (false, true) => "HTTPS probe passed",
+                            (false, false) => "HTTPS probe failed",
+                            (true, true) => "Pool probe passed",
+                            (true, false) => "Pool probe failed",
                         },
                     );
                     p.workers[i].failures

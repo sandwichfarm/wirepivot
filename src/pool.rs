@@ -1,5 +1,7 @@
 use crate::{
-    config::{Mode, Policy},
+    config::{Mode, Policy, Route, Tuning},
+    protocol::Target,
+    rules::{self, Matcher, Probe},
     worker::Backend,
 };
 use anyhow::{Result, ensure};
@@ -8,6 +10,7 @@ use serde::Serialize;
 use std::{
     collections::VecDeque,
     io::Write,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -94,6 +97,32 @@ impl Worker {
 }
 #[derive(Serialize, Clone)]
 pub struct Event(pub u64, pub &'static str, pub String, pub String);
+// Where a connection may go: a pool, or one exit a rule pins it to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    Group(usize),
+    Exit(usize),
+}
+#[derive(Clone, Debug)]
+pub struct Way {
+    pub pick: Pick,
+    pub countries: Vec<String>,
+    // Try the default route when the target has no usable exit.
+    pub fallback: bool,
+}
+// A pool's members and selection state. Without pools there is one group of
+// every exit that uses the gateway's own strategy and tuning.
+#[derive(Clone)]
+pub struct Group {
+    pub name: String,
+    mode: Option<Mode>,
+    tuning: Option<Tuning>,
+    pub probes: Option<Vec<Probe>>,
+    pub members: Vec<usize>,
+    last: Option<usize>,
+    // Failover's active exit. Retries and overflow do not move it, only a failure.
+    pub current: Option<usize>,
+}
 #[derive(Clone)]
 pub struct Pool {
     pub policy: Policy,
@@ -103,10 +132,14 @@ pub struct Pool {
     pub samples: VecDeque<(u64, u64)>,
     pub throughput: f64,
     pub started: Instant,
-    order: Vec<usize>,
-    pub last: Option<usize>,
-    // Failover's active exit. Retries and overflow do not move it, only a failure.
-    pub current: Option<usize>,
+    pub groups: Vec<Group>,
+    // Each worker's group.
+    member: Vec<usize>,
+    matchers: Arc<Vec<Matcher>>,
+    // Exits a rule sends traffic to directly. They stay warm.
+    pinned: Vec<usize>,
+    // Connections matched by each rule, then by the default route.
+    pub hits: Vec<u64>,
 }
 impl Pool {
     pub fn new(policy: Policy, workers: Vec<Worker>) -> Self {
@@ -118,9 +151,11 @@ impl Pool {
             samples: VecDeque::new(),
             throughput: 0.,
             started: Instant::now(),
-            order: vec![],
-            last: None,
-            current: None,
+            groups: vec![],
+            member: vec![],
+            matchers: Arc::new(vec![]),
+            pinned: vec![],
+            hits: vec![],
         };
         pool.install(policy);
         pool
@@ -131,19 +166,38 @@ impl Pool {
         self.events.push_front(Event(now(), kind, who, reason));
         self.events.truncate(128)
     }
+    fn index(&self, id: &str) -> usize {
+        self.workers.iter().position(|w| w.id == id).unwrap()
+    }
+    fn mode(&self, g: usize) -> Mode {
+        self.groups[g].mode.unwrap_or(self.policy.policy)
+    }
+    // The health and rotation settings that apply to an exit.
+    pub fn tuning(&self, i: usize) -> &Tuning {
+        let g = &self.groups[self.member[i]];
+        g.tuning.as_ref().unwrap_or(&self.policy.tuning)
+    }
+    pub fn probes(&self, i: usize) -> Option<Vec<Probe>> {
+        self.groups[self.member[i]].probes.clone()
+    }
+    // Failover's active exits, one at most per pool.
+    pub fn active(&self) -> Vec<usize> {
+        self.groups.iter().filter_map(|g| g.current).collect()
+    }
     pub fn install(&mut self, p: Policy) {
-        self.order = p
-            .order
-            .iter()
-            .map(|id| self.workers.iter().position(|w| &w.id == id).unwrap())
+        let before: Vec<(String, Mode, Option<usize>, Option<usize>)> = (0..self.groups.len())
+            .map(|g| {
+                let x = &self.groups[g];
+                (x.name.clone(), self.mode(g), x.last, x.current)
+            })
             .collect();
         self.event(
             None,
             "Configuration",
             format!("Revision {} applied", p.revision),
         );
-        if self.policy.policy != p.policy {
-            self.current = None
+        if self.policy.rules != p.rules || self.hits.len() != p.rules.len() + 1 {
+            self.hits = vec![0; p.rules.len() + 1];
         }
         // Turning handover off, or disabling the exit, lets a standby tunnel drain now.
         for w in &mut self.workers {
@@ -152,6 +206,55 @@ impl Pool {
             }
         }
         self.policy = p;
+        let p = &self.policy;
+        let groups: Vec<Group> = if p.pools.is_empty() {
+            vec![Group {
+                name: String::new(),
+                mode: None,
+                tuning: None,
+                probes: None,
+                members: p.order.iter().map(|id| self.index(id)).collect(),
+                last: None,
+                current: None,
+            }]
+        } else {
+            p.pools
+                .iter()
+                .map(|d| Group {
+                    name: d.name.clone(),
+                    mode: Some(d.policy),
+                    tuning: Some(d.rotation.apply(&p.tuning)),
+                    probes: (!d.probes.is_empty())
+                        .then(|| d.probes.iter().map(|t| rules::probe(t).unwrap()).collect()),
+                    members: d.exits.iter().map(|id| self.index(id)).collect(),
+                    last: None,
+                    current: None,
+                })
+                .collect()
+        };
+        self.member = vec![0; self.workers.len()];
+        for (g, group) in groups.iter().enumerate() {
+            group.members.iter().for_each(|&i| self.member[i] = g);
+        }
+        self.groups = groups;
+        // A surviving pool keeps its cursor, and its active exit unless its strategy changed.
+        for (name, mode, last, current) in before {
+            if let Some(g) = self.groups.iter().position(|x| x.name == name) {
+                let same = self.mode(g) == mode;
+                let x = &mut self.groups[g];
+                x.last = last.filter(|i| x.members.contains(i));
+                x.current = current.filter(|i| same && x.members.contains(i));
+            }
+        }
+        let rules = &self.policy.rules;
+        self.matchers = Arc::new(rules.iter().map(|r| Matcher::new(r).unwrap()).collect());
+        self.pinned = rules
+            .iter()
+            .filter_map(|r| match &r.to {
+                Route::Exit(id) if !r.off => Some(self.index(id)),
+                _ => None,
+            })
+            .collect();
         self.rebalance();
     }
     pub fn find(&self, backend: &Arc<Backend>) -> Option<usize> {
@@ -159,16 +262,65 @@ impl Pool {
             .iter()
             .position(|w| w.backend.as_ref().is_some_and(|b| Arc::ptr_eq(b, backend)))
     }
-    // Replace the exit list while keeping sessions, counters and the active
-    // failover exit for exits that survive the edit.
+    // Replace the exit list while keeping sessions, counters and each pool's
+    // cursor and active exit for exits that survive the edit.
     pub fn reconfigure(&mut self, workers: Vec<Worker>, policy: Policy) {
         let backend = |i: Option<usize>| i.and_then(|i| self.workers[i].backend.clone());
-        let (last, current) = (backend(self.last), backend(self.current));
+        let saved: Vec<_> = self
+            .groups
+            .iter()
+            .map(|g| (g.name.clone(), backend(g.last), backend(g.current)))
+            .collect();
         self.workers = workers;
-        (self.last, self.current) = (None, None);
+        self.groups.clear();
         self.install(policy);
-        self.last = last.and_then(|b| self.find(&b));
-        self.current = current.and_then(|b| self.find(&b));
+        for (name, last, current) in saved {
+            let (last, current) = (
+                last.and_then(|b| self.find(&b)),
+                current.and_then(|b| self.find(&b)),
+            );
+            if let Some(g) = self.groups.iter_mut().find(|g| g.name == name) {
+                g.last = last.filter(|i| g.members.contains(i));
+                g.current = current.filter(|i| g.members.contains(i));
+            }
+        }
+    }
+    // Where a route leads. None blocks the connection.
+    pub fn route(&self, to: &Route) -> Option<Way> {
+        let way = |pick| Way {
+            pick,
+            countries: vec![],
+            fallback: false,
+        };
+        match to {
+            Route::Block => None,
+            Route::Exit(id) => Some(way(Pick::Exit(self.index(id)))),
+            Route::Pool(name) => Some(way(Pick::Group(
+                self.groups.iter().position(|g| &g.name == name).unwrap(),
+            ))),
+            Route::Default => match &self.policy.default_route {
+                Route::Default => Some(way(Pick::Group(0))),
+                other => self.route(other),
+            },
+        }
+    }
+    // The first enabled rule that matches decides, then the default route.
+    pub fn decide(&mut self, target: &Target, client: Option<IpAddr>) -> Option<Way> {
+        let matchers = self.matchers.clone();
+        let found = matchers
+            .iter()
+            .zip(&self.policy.rules)
+            .position(|(m, r)| !r.off && m.matches(target, client));
+        let n = found.unwrap_or(self.policy.rules.len());
+        self.hits[n] += 1;
+        let Some(r) = found else {
+            return self.route(&Route::Default);
+        };
+        let rule = &self.policy.rules[r];
+        let mut way = self.route(&rule.to)?;
+        way.countries = rule.countries.clone();
+        way.fallback = rule.fallback;
+        Some(way)
     }
     pub fn state(&self, i: usize) -> Health {
         let w = &self.workers[i];
@@ -200,19 +352,21 @@ impl Pool {
     // Down, or degraded when degraded exits count as failed.
     fn failed(&self, i: usize) -> bool {
         match self.state(i) {
-            Health::Down => true,
+            // A new tunnel that fails while it starts has a working stand-in.
+            Health::Down => self.standby(i).is_none(),
             Health::Degraded => self.policy.tuning.degraded,
             _ => false,
         }
     }
     pub fn health(&self, i: usize) -> Health {
         let w = &self.workers[i];
+        let t = self.tuning(i);
         if w.last
-            .is_some_and(|t| t.elapsed() > Duration::from_secs(self.policy.tuning.interval * 2))
+            .is_some_and(|v| v.elapsed() > Duration::from_secs(t.interval * 2))
         {
             return Health::Down;
         }
-        let slow = self.policy.tuning.slow;
+        let slow = t.slow;
         if w.since.is_some() {
             if w.failures > 0 || slow > 0 && w.ms.is_some_and(|ms| ms > slow) {
                 Health::Degraded
@@ -228,11 +382,11 @@ impl Pool {
         }
     }
     pub fn available(&self) -> bool {
-        self.order.iter().any(|&i| self.routable(i))
+        (0..self.workers.len()).any(|i| self.routable(i))
     }
     pub fn drain(&mut self, i: usize, value: bool) -> Result<()> {
         ensure!(
-            !value || self.order.iter().any(|&j| j != i && self.routable(j)),
+            !value || (0..self.workers.len()).any(|j| j != i && self.routable(j)),
             "cannot drain last ready exit"
         );
         self.workers[i].draining = value;
@@ -255,7 +409,7 @@ impl Pool {
             return;
         }
         let before = self.state(i);
-        let t = &self.policy.tuning;
+        let t = self.tuning(i);
         let (interval, passes, limit) = (t.interval, t.passes, t.failures);
         let w = &mut self.workers[i];
         let now_t = Instant::now();
@@ -310,32 +464,46 @@ impl Pool {
             w.generation += 1;
         }
     }
-    // Keep up to `warm` usable exits running. A failed warm exit is replaced by the
-    // next cold one and goes cold itself once enough replacements are ready.
+    // Keep up to `warm` usable exits running in each pool. A failed warm exit is
+    // replaced by the next cold one and goes cold itself once enough replacements
+    // are ready. Exits a rule sends traffic to directly stay warm.
     pub fn rebalance(&mut self) {
-        self.balance();
+        for i in self.pinned.clone() {
+            let off = self.policy.disabled.contains(&self.workers[i].id);
+            if self.workers[i].warm == off {
+                self.heat(i, !off)
+            }
+        }
+        for g in 0..self.groups.len() {
+            self.balance(g);
+        }
         // Backends start warm. Tell each one where it stands, including new ones.
         for w in &self.workers {
             w.backend.iter().for_each(|b| b.heat(w.warm))
         }
     }
-    fn balance(&mut self) {
-        let limit = self.policy.tuning.warm as usize;
+    fn balance(&mut self, g: usize) {
+        let members: Vec<usize> = self.groups[g]
+            .members
+            .iter()
+            .copied()
+            .filter(|i| !self.pinned.contains(i))
+            .collect();
+        let limit = self.tuning_of(g).warm as usize;
         if limit == 0 {
-            for i in 0..self.workers.len() {
+            for &i in &members {
                 if !self.workers[i].warm {
                     self.heat(i, true)
                 }
             }
             return;
         }
-        let enabled: Vec<usize> = self
-            .order
+        let enabled: Vec<usize> = members
             .iter()
             .copied()
             .filter(|&i| !self.policy.disabled.contains(&self.workers[i].id))
             .collect();
-        for i in 0..self.workers.len() {
+        for &i in &members {
             if self.workers[i].warm && !enabled.contains(&i) {
                 self.heat(i, false)
             }
@@ -395,32 +563,50 @@ impl Pool {
             );
         }
     }
+    fn tuning_of(&self, g: usize) -> &Tuning {
+        self.groups[g]
+            .tuning
+            .as_ref()
+            .unwrap_or(&self.policy.tuning)
+    }
     // No network or filesystem operations are allowed in selection.
-    fn choose(&mut self, skip: Option<usize>) -> Option<usize> {
+    fn choose(&mut self, skip: Option<usize>, way: &Way) -> Option<usize> {
         if self.active >= self.policy.tuning.total {
             return None;
         }
+        self.select(skip, way).or_else(|| {
+            let other = way.fallback.then(|| self.route(&Route::Default))??;
+            self.select(skip, &other)
+        })
+    }
+    fn select(&mut self, skip: Option<usize>, way: &Way) -> Option<usize> {
         // Prefer healthy exits. Degraded ones are a fallback when they count as failed.
         let strict = self.policy.tuning.degraded;
-        let (next, strict) = match self.pick(skip, strict) {
+        let (next, strict) = match self.pick(skip, strict, way) {
             Some(i) => (i, strict),
-            None => (self.pick(skip, false)?, false),
+            None => (self.pick(skip, false, way)?, false),
         };
-        if self.policy.policy == Mode::Failover
-            && !self.current.is_some_and(|i| self.keeps(i, strict))
-        {
-            self.current = Some(next);
-            let reason = "Active for failover".to_owned();
-            self.event(Some(next), "Routing", reason);
+        if let Pick::Group(g) = way.pick {
+            // A country filter borrows exits without moving the pool's active one.
+            if self.mode(g) == Mode::Failover
+                && way.countries.is_empty()
+                && !self.groups[g]
+                    .current
+                    .is_some_and(|i| self.keeps(i, strict))
+            {
+                self.groups[g].current = Some(next);
+                let reason = "Active for failover".to_owned();
+                self.event(Some(next), "Routing", reason);
+            }
+            self.groups[g].last = Some(next);
         }
-        self.last = Some(next);
         Some(next)
     }
     // Whether an exit is healthy enough to stay failover's active exit.
     fn keeps(&self, i: usize, strict: bool) -> bool {
         self.routable(i) && !(strict && self.failed(i))
     }
-    fn pick(&self, skip: Option<usize>, strict: bool) -> Option<usize> {
+    fn pick(&self, skip: Option<usize>, strict: bool, way: &Way) -> Option<usize> {
         let limit = self.policy.tuning.limit;
         let eligible = |i: usize| {
             Some(i) != skip
@@ -428,46 +614,64 @@ impl Pool {
                 && !(strict && self.failed(i))
                 && self.workers[i].count < limit
         };
-        match self.policy.policy {
+        let g = match way.pick {
+            Pick::Exit(i) => return Some(i).filter(|&i| eligible(i)),
+            Pick::Group(g) => g,
+        };
+        let group = &self.groups[g];
+        let order: Vec<usize> = group
+            .members
+            .iter()
+            .copied()
+            .filter(|&i| {
+                way.countries.is_empty()
+                    || way
+                        .countries
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&self.workers[i].country))
+            })
+            .collect();
+        match self.mode(g) {
             Mode::RoundRobin => {
-                let pos = self
-                    .order
+                let pos = order
                     .iter()
-                    .position(|i| Some(*i) == self.last)
+                    .position(|i| Some(*i) == group.last)
                     .map_or(0, |p| p + 1);
-                self.order
+                order
                     .iter()
                     .cycle()
                     .skip(pos)
-                    .take(self.order.len())
+                    .take(order.len())
                     .copied()
                     .find(|&i| eligible(i))
             }
             // Stay on the active exit until it fails. Never move back on our own.
-            Mode::Failover => self
+            Mode::Failover => group
                 .current
-                .filter(|&i| eligible(i))
-                .or_else(|| self.order.iter().copied().find(|&i| eligible(i))),
+                .filter(|&i| order.contains(&i) && eligible(i))
+                .or_else(|| order.iter().copied().find(|&i| eligible(i))),
             Mode::Random => {
                 let mut rng = rand::rng();
                 let mut selected = None;
                 let mut n = 0;
-                for &i in &self.order {
-                    if Some(i) != self.last && eligible(i) {
+                for &i in &order {
+                    if Some(i) != group.last && eligible(i) {
                         n += 1;
                         if rng.random_range(0..n) == 0 {
                             selected = Some(i)
                         }
                     }
                 }
-                selected.or_else(|| self.last.filter(|&i| eligible(i)))
+                selected.or_else(|| group.last.filter(|&i| order.contains(&i) && eligible(i)))
             }
         }
     }
-    // How long a new session may live before it is closed so the client reconnects.
-    pub fn lifetime(&self) -> Option<Duration> {
-        let t = &self.policy.tuning;
-        (self.policy.policy == Mode::Random && t.schedule)
+    // How long a new session may live before it is closed so the client
+    // reconnects. A session pinned to one exit by a rule has nowhere else to go.
+    pub fn lifetime(&self, i: usize, way: &Way) -> Option<Duration> {
+        let g = self.member[i];
+        let t = self.tuning_of(g);
+        (way.pick != Pick::Exit(i) && self.mode(g) == Mode::Random && t.schedule)
             .then(|| Duration::from_secs(rand::rng().random_range(t.min..=t.max)))
     }
 }
@@ -481,11 +685,16 @@ pub struct Lease {
     pool: Shared,
 }
 impl Lease {
+    // A connection on the default route.
     pub fn acquire(pool: &Shared, skip: Option<usize>) -> Option<Self> {
+        let way = pool.lock().unwrap().route(&Route::Default)?;
+        Self::take(pool, skip, &way)
+    }
+    pub fn take(pool: &Shared, skip: Option<usize>, way: &Way) -> Option<Self> {
         let mut p = pool.lock().unwrap();
-        let index = p.choose(skip)?;
+        let index = p.choose(skip, way)?;
         p.active += 1;
-        let lifetime = p.lifetime();
+        let lifetime = p.lifetime(index, way);
         let standby = p.standby(index).cloned();
         let w = &mut p.workers[index];
         w.count += 1;

@@ -48,6 +48,24 @@ Correct any row, or leave one out, then confirm. The country and city fields sug
 
 One device key may be reused across a provider's servers, as Mullvad does. Two exits are duplicates only when they share both the private key and the peer.
 
+### Add Mullvad relays
+
+**Exits → Browse Mullvad** lists Mullvad's WireGuard relays. Browsing needs no account. Filter by search text, country, city, provider, Mullvad-owned or rented servers, DAITA, 10 Gbps ports and online status. You can hide relays already in the pool, or show only your selection. Sort by relay, location, provider or speed.
+
+- Click a row to select it. Shift-click selects every row between it and the last row you clicked.
+- The header checkbox and **Select all shown** select every row that matches the filters. **One per city** picks a single relay per city: Mullvad-owned first, then the fastest. **Invert** and **Clear** act on the rows shown.
+- With the list focused, the arrow keys move, Space toggles, Shift+arrow extends the selection, and Ctrl+A or ⌘+A selects every row shown.
+- Offline relays, and relays whose hostname is already an exit ID, cannot be selected.
+
+Choose a WireGuard key, then **Add**:
+
+- **Reuse the key of an existing Mullvad exit.** The new exits share that exit's private key and tunnel address. No account number is needed, and no device is added. Any exit whose profile uses Mullvad's DNS, `10.64.0.1`, counts, including imported ones.
+- **Register a new device.** Enter your account number and optionally **Check** it, which shows when the account expires and how many devices it has. On **Add**, the gateway creates a key pair, registers the public key as a new device, and writes one profile per relay. If the exits are refused, the device is removed again.
+
+Each relay becomes an exit named after its hostname, labelled with its country and city, with a free loopback SOCKS port. All are added in one revision, or none are. A new device can take a minute to reach every relay, so its exits may show as down at first.
+
+**The account number is kept in memory only.** It lives in the dialog while it is open, and closing the dialog, leaving the page or signing out forgets it. The console never writes it to browser storage, the URL or a form. The gateway forwards it to `api.mullvad.net` for the one request that needs it, and never saves or logs it. The device's private key is created on the gateway. It is saved in each exit's profile in the state file, like any imported profile, and is never sent to the browser.
+
 ### Change the country or city
 
 Select an **Admin** exit and click its flag, country or city in the header. Type to filter, then press Enter to save or Escape to cancel. An empty value clears the label. Label changes restart nothing.
@@ -64,12 +82,14 @@ Overview shows active streams, readiness, throughput and recent checks. The char
 
 ## Change policy
 
-Edit the rotation strategy and its schedule, the warm pool, rotation order, enabled exits, thresholds and connection limits. Schedule bounds accept durations such as 45s, 10m or 1h30m. With more than 8 exits, the order list adds a filter, Warm/Cold/Off tabs, move to top and bottom, and a position you can click and type. The overview folds cold exits into one row. Review the diff before applying. A successful update writes a new revision to disk and changes routing for new connections. Review rollback restores the previous settings as a new revision within the current session. A stale revision must be refreshed before saving.
+Edit the rotation strategy and its schedule, the warm pool, rotation order, enabled exits, thresholds and connection limits. Schedule bounds accept durations such as 45s, 10m or 1h30m. With more than 8 exits, the order list adds a filter, Warm/Cold/Off tabs, move to top and bottom, and a position you can click and type. The overview folds cold exits into one row. Edits on the **Pools**, **Rules** and **Configuration** pages go into one draft, and the save bar on each of them counts the unsaved changes. Configuration holds the gateway's **Health & limits** and **Review**, where you check the diff before applying. A successful update writes a new revision to disk and changes routing for new connections. Review rollback restores the previous settings as a new revision within the current session. A stale revision must be refreshed before saving.
+
+**Pools** lists the pools, or one _All exits_ group when there are none. The selected pool has tabs for Rotation, Warm pool, Health checks and Exits, and the chosen tab stays open as you switch pools. Creating the first pool moves every exit into it and makes it the default route. Each pool has its own strategy, warm limit, health thresholds and probe targets, and its member order. Without pools, health checks are the gateway's settings under Configuration → Health & limits. Move an exit between pools from its row on the Exits tab. A pool can be deleted once it is empty and no rule uses it. **Rules** edits the ordered rule list and the default route, shows how many connections each rule matched since it last changed, and tests where a destination would go under the draft without sending anything.
 
 A persisted policy takes precedence over startup policy and tuning. Existing order and disabled settings follow exit IDs. New IDs go at the end. Keep at least one enabled exit when the pool is nonempty.
 
 ## Health and API
 
-GET /readyz returns 200 when at least one enabled exit is healthy, otherwise 503. It is local and does not require a token. GET /api/status, POST /api/change, POST /api/exits, POST /api/endpoint and POST /api/policy require a bearer token. Mutations use JSON. Do not publish this port. Activity includes the most recent 128 state transitions and administration events, without request destinations.
+GET /readyz returns 200 when at least one enabled exit is healthy, otherwise 503. It is local and does not require a token. GET /api/status, POST /api/change, POST /api/exits, POST /api/endpoint, POST /api/policy and POST /api/route require a bearer token. Mutations use JSON. Do not publish this port. Activity includes the most recent 128 state transitions and administration events, without request destinations.
 
 `GET /api/status` returns the effective `endpoint`, the configured override `client_endpoint`, the `automatic_endpoint`, `listen`, `loopback` and `local_ips`. The automatic and effective addresses can be null when a choice is required. Send `{"previous":"","value":"proxy.example.org:3128"}` to `POST /api/endpoint` with the last observed override as `previous`. An empty `value` restores automatic selection. A concurrent change returns 409.
