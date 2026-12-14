@@ -1163,10 +1163,25 @@ async fn cold_backends_stop_and_restart_their_checks() {
     b.wake.notify_one();
     assert!(!probed(&mut pb, 300).await);
     // Cooling waits for open sessions, then stops the checks. Warming restarts them.
+    let closed = a.cut();
+    tokio::pin!(closed);
     a.enter();
+    // Warming again within the drain window keeps the worker and its session.
+    a.heat(false);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    a.heat(true);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut closed)
+            .await
+            .is_err()
+    );
     a.heat(false);
     b.heat(true);
     assert!(probed(&mut pb, 2000).await);
+    // A session still open when the drain window ends is told to close.
+    tokio::time::timeout(Duration::from_secs(2), closed)
+        .await
+        .unwrap();
     a.leave();
     tokio::time::sleep(quiet).await;
     a.wake.notify_one();
@@ -2262,6 +2277,159 @@ fn diverse_warm_pool_starts_exits_elsewhere() {
     let p = placed(&germany, Mode::RoundRobin, tuning);
     down(&p, 0);
     assert_eq!(states(&p), [Down, Ready, Warming]);
+}
+
+#[test]
+fn diversity_swaps_idle_warm_exits_one_at_a_time() {
+    use Health::*;
+    let order = Tuning {
+        warm: 2,
+        ..Default::default()
+    };
+    let germany = [PLACES[0], PLACES[1], ("e", "Hamburg", "de")];
+    let places = [germany[0], germany[1], germany[2], PLACES[2], PLACES[3]];
+    let p = placed(&places, Mode::RoundRobin, order);
+    assert_eq!(states(&p), [Ready, Ready, Cold, Cold, Cold]);
+    let turn_on = |p: &Shared| {
+        let mut p = p.lock().unwrap();
+        let mut policy = p.policy.clone();
+        policy.tuning.select = Select::Spread;
+        policy.tuning.spread = Level::Country;
+        p.install(policy);
+    };
+    // Both warm exits are busy, so neither moves.
+    let a = Lease::acquire(&p, None).unwrap();
+    let b = Lease::acquire(&p, None).unwrap();
+    assert_eq!((a.index, b.index), (0, 1));
+    turn_on(&p);
+    assert_eq!(states(&p), [Ready, Ready, Cold, Cold, Cold]);
+    // Once one is idle, a cold exit in another country starts in its place,
+    // and the idle one goes cold when the newcomer is ready.
+    drop(b);
+    assert_eq!(states(&p), [Ready, Ready, Cold, Warming, Cold]);
+    up(&p, 3);
+    assert_eq!(states(&p), [Ready, Cold, Cold, Ready, Cold]);
+    assert!(
+        p.lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.2 == "b" && e.3 == "Cold · made way for an exit in another place")
+    );
+    // The pool is spread now, so the busy exit keeps its place when it is idle.
+    drop(a);
+    assert_eq!(states(&p), [Ready, Cold, Cold, Ready, Cold]);
+    // A yielding exit that is busy when its replacement is ready stays until idle.
+    let p = placed(
+        &places,
+        Mode::RoundRobin,
+        Tuning {
+            warm: 2,
+            ..Default::default()
+        },
+    );
+    turn_on(&p);
+    assert_eq!(states(&p), [Ready, Ready, Cold, Warming, Cold]);
+    let way = p.lock().unwrap().route(&Route::Default).unwrap();
+    let b = Lease::take(&p, Some(0), &way).unwrap();
+    assert_eq!(b.index, 1);
+    up(&p, 3);
+    assert_eq!(states(&p), [Ready, Ready, Cold, Ready, Cold]);
+    drop(b);
+    assert_eq!(states(&p), [Ready, Cold, Cold, Ready, Cold]);
+    // A yielding exit takes no new sessions, and a busy one does not hold up the
+    // next swap once its replacement is ready.
+    let p = placed(
+        &places,
+        Mode::RoundRobin,
+        Tuning {
+            warm: 3,
+            ..Default::default()
+        },
+    );
+    turn_on(&p);
+    assert_eq!(states(&p), [Ready, Ready, Ready, Warming, Cold]);
+    let leases: Vec<Lease> = (0..6).map(|_| Lease::acquire(&p, None).unwrap()).collect();
+    assert!(leases.iter().all(|l| l.index != 2));
+    drop(leases);
+    let pin = Way {
+        pick: Pick::Exit(2),
+        countries: vec![],
+        fallback: false,
+    };
+    let e = Lease::take(&p, None, &pin).unwrap();
+    up(&p, 3);
+    assert_eq!(states(&p), [Ready, Ready, Ready, Ready, Warming]);
+    up(&p, 4);
+    assert_eq!(states(&p), [Ready, Cold, Ready, Ready, Ready]);
+    drop(e);
+    assert_eq!(states(&p), [Ready, Cold, Cold, Ready, Ready]);
+    // Turning diversity off while a swap is pending keeps every exit.
+    let p = placed(
+        &places,
+        Mode::RoundRobin,
+        Tuning {
+            warm: 2,
+            ..Default::default()
+        },
+    );
+    turn_on(&p);
+    {
+        let mut p = p.lock().unwrap();
+        let mut policy = p.policy.clone();
+        policy.tuning.select = Select::Order;
+        p.install(policy);
+        assert!(p.workers.iter().all(|w| !w.yields));
+    }
+}
+
+#[test]
+fn drained_exits_go_cold_until_resumed() {
+    use Health::*;
+    let p = placed(
+        &PLACES,
+        Mode::RoundRobin,
+        Tuning {
+            warm: 2,
+            ..Default::default()
+        },
+    );
+    assert_eq!(states(&p), [Ready, Ready, Cold, Cold]);
+    let a = Lease::acquire(&p, None).unwrap();
+    assert_eq!(a.index, 0);
+    // Draining stops new sessions at once and starts the next cold exit.
+    p.lock().unwrap().drain(0, true).unwrap();
+    assert_eq!(states(&p), [Draining, Ready, Warming, Cold]);
+    assert!(!p.lock().unwrap().workers[0].warm);
+    assert_eq!(next(&p), 1);
+    // Its last stream ending leaves it drained, and it stays out of rotation.
+    drop(a);
+    assert_eq!(states(&p), [Drained, Ready, Warming, Cold]);
+    up(&p, 2);
+    assert_eq!(states(&p), [Drained, Ready, Ready, Cold]);
+    assert_eq!(picks(&p, 4), [2, 1, 2, 1]);
+    {
+        let p = p.lock().unwrap();
+        let reasons: Vec<_> = p
+            .events
+            .iter()
+            .filter(|e| e.2 == "a")
+            .map(|e| e.3.as_str())
+            .collect();
+        assert!(reasons.contains(&"Drained"));
+        assert!(reasons.contains(&"Draining · open streams close after the drain window"));
+    }
+    // An idle exit is drained at once. Resuming puts an exit back in line.
+    p.lock().unwrap().drain(1, true).unwrap();
+    assert_eq!(states(&p), [Drained, Drained, Ready, Warming]);
+    p.lock().unwrap().drain(0, false).unwrap();
+    assert_eq!(states(&p), [Cold, Drained, Ready, Warming]);
+    // With every exit warm, a drained one stays cold too.
+    let p = placed(&PLACES, Mode::RoundRobin, Tuning::default());
+    p.lock().unwrap().drain(3, true).unwrap();
+    assert_eq!(states(&p), [Ready, Ready, Ready, Drained]);
+    p.lock().unwrap().drain(3, false).unwrap();
+    assert_eq!(states(&p), [Ready, Ready, Ready, Warming]);
 }
 
 fn timed(speeds: &[Option<f64>], mode: Mode, tuning: Tuning) -> Shared {

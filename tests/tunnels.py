@@ -548,17 +548,23 @@ wg_config="{client}"
     policy["policy"] = "failover"
     request("policy", policy)
     request("policy", policy, 409)
+    health = lambda i: request()["exits"][i]["state"]
     request("change", {"action": "drain", "id": "b"})
+    assert health(1) == "Drained"
     request("change", {"action": "drain", "id": "a"}, 409)
+    # A resumed exit warms up again before it takes connections.
     request("change", {"action": "resume", "id": "b"})
+    ready(2)
     request("change", {"action": "drain", "id": "a"})
     assert once() == b"b"
     assert request()["active"] == ["b"]
-    s.sendall(b"still open\n")
-    assert f.readline() == b"astill open\n"
+    # The stream left open on the drained exit closes when the drain window ends.
+    assert f.readline() == b""
+    until(lambda: health(0) == "Drained", 5)
     s.close()
     f.close()
     request("change", {"action": "resume", "id": "a"})
+    ready(2)
     # A warm pool of one stops the second worker process and starts it again on demand.
     workers = lambda: len(sp.check_output(["pgrep", "-P", str(service.pid)]).split())
     policy = request()["policy"]

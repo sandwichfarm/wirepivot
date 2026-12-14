@@ -36,7 +36,10 @@ pub enum Health {
     Degraded,
     Down,
     Recovering,
+    // Drained by hand: takes no new sessions and goes cold. Open sessions get
+    // the drain window, then close. It stays drained until it is resumed.
     Draining,
+    Drained,
     Disabled,
     // Not running. A cold exit starts when the warm pool needs a replacement.
     Cold,
@@ -70,6 +73,10 @@ pub struct Worker {
     pub generation: u64,
     #[serde(skip)]
     pub draining: bool,
+    // An idle warm exit that shares a place with another warm one. It makes way
+    // for a cold exit elsewhere and goes cold once that one is ready.
+    #[serde(skip)]
+    pub yields: bool,
     #[serde(skip)]
     pub failures: u32,
     // Unchanged exits keep the same backend, and so their health, across edits.
@@ -100,6 +107,7 @@ impl Worker {
             since: None,
             generation: 0,
             draining: false,
+            yields: false,
             failures: 0,
             backend: None,
             standby: None,
@@ -361,11 +369,15 @@ impl Pool {
         if self.policy.disabled.contains(&w.id) {
             return Health::Disabled;
         }
+        if w.draining {
+            return if w.count > 0 {
+                Health::Draining
+            } else {
+                Health::Drained
+            };
+        }
         if !w.warm {
             return Health::Cold;
-        }
-        if w.draining {
-            return Health::Draining;
         }
         self.health(i)
     }
@@ -424,11 +436,13 @@ impl Pool {
             "cannot drain last ready exit"
         );
         self.workers[i].draining = value;
-        self.event(
-            Some(i),
-            "Routing",
-            if value { "Draining" } else { "Resumed" }.to_owned(),
-        );
+        let reason = match (value, self.workers[i].count) {
+            (false, _) => "Resumed",
+            (true, 0) => "Drained",
+            (true, _) => "Draining · open streams close after the drain window",
+        };
+        self.event(Some(i), "Routing", reason.to_owned());
+        self.rebalance();
         Ok(())
     }
     pub fn observe(&mut self, i: usize, generation: u64, ms: Option<u64>, reason: &str) {
@@ -492,6 +506,7 @@ impl Pool {
     fn heat(&mut self, i: usize, warm: bool) {
         let w = &mut self.workers[i];
         w.warm = warm;
+        w.yields = false;
         // A cold exit has no evidence. It warms up from scratch.
         if !warm {
             (w.last, w.since, w.checks, w.failures, w.ms) = (None, None, 0, 0, None);
@@ -503,7 +518,7 @@ impl Pool {
     // are ready. Exits a rule sends traffic to directly stay warm.
     pub fn rebalance(&mut self) {
         for i in self.pinned.clone() {
-            let off = self.policy.disabled.contains(&self.workers[i].id);
+            let off = !self.usable(i);
             if self.workers[i].warm == off {
                 self.heat(i, !off)
             }
@@ -524,28 +539,29 @@ impl Pool {
             .filter(|i| !self.pinned.contains(i))
             .collect();
         let limit = self.tuning_of(g).warm as usize;
-        if limit == 0 {
-            for &i in &members {
-                if !self.workers[i].warm {
-                    self.heat(i, true)
-                }
-            }
-            return;
-        }
         let enabled: Vec<usize> = members
             .iter()
             .copied()
-            .filter(|&i| !self.policy.disabled.contains(&self.workers[i].id))
+            .filter(|&i| self.usable(i))
             .collect();
         for &i in &members {
             if self.workers[i].warm && !enabled.contains(&i) {
                 self.heat(i, false)
             }
         }
+        if limit == 0 {
+            for &i in &enabled {
+                if !self.workers[i].warm {
+                    self.heat(i, true)
+                }
+            }
+            return;
+        }
+        // An exit that makes way no longer counts, so its replacement starts.
         let good = |p: &Self| {
             enabled
                 .iter()
-                .filter(|&&i| p.workers[i].warm && !p.failed(i))
+                .filter(|&&i| p.workers[i].warm && !p.failed(i) && !p.workers[i].yields)
                 .count()
         };
         let mut cold: Vec<usize> = enabled
@@ -560,6 +576,7 @@ impl Pool {
         }
         // Never-failed exits first, in priority order, then the longest-cooled ones.
         cold.sort_by_key(|&i| self.workers[i].cooled);
+        self.make_way(g, limit, &cold, &enabled);
         let mut started = vec![];
         while good(self) < limit && !cold.is_empty() {
             let i = cold.remove(self.spaced(&t, &cold, &enabled));
@@ -568,7 +585,7 @@ impl Pool {
         }
         let ready = enabled
             .iter()
-            .filter(|&&i| self.routable(i) && !self.failed(i))
+            .filter(|&&i| self.routable(i) && !self.failed(i) && !self.workers[i].yields)
             .count();
         let failed: Vec<usize> = enabled
             .iter()
@@ -580,6 +597,14 @@ impl Pool {
                 self.heat(i, false);
                 self.workers[i].cooled = Some(Instant::now());
                 self.event(Some(i), "Routing", "Cold · replaced".to_owned());
+            }
+            // An exit that made way goes once it is idle, so no stream is cut.
+            for &i in &enabled {
+                if self.workers[i].yields && self.workers[i].count == 0 {
+                    self.heat(i, false);
+                    let reason = "Cold · made way for an exit in another place";
+                    self.event(Some(i), "Routing", reason.to_owned());
+                }
             }
         }
         // Too many after a recovery or a lower limit: cool the lowest priority,
@@ -601,6 +626,49 @@ impl Pool {
             );
         }
     }
+    // Takes new sessions and may run: not disabled and not drained by hand.
+    fn usable(&self, i: usize) -> bool {
+        let w = &self.workers[i];
+        !w.draining && !self.policy.disabled.contains(&w.id)
+    }
+    // Diversity swaps an idle warm exit that shares a place with another warm
+    // one for a cold exit apart from the rest, one at a time. The cold one starts
+    // first, so the pool never shrinks. Busy exits and failover's active exit stay.
+    fn make_way(&mut self, g: usize, limit: usize, cold: &[usize], enabled: &[usize]) {
+        let t = self.tuning_of(g);
+        let (spread, level) = (t.select == Select::Spread, t.spread);
+        for &i in enabled {
+            // Turning diversity off keeps every exit in its place.
+            self.workers[i].yields &= spread;
+        }
+        let staying: Vec<usize> = enabled
+            .iter()
+            .copied()
+            .filter(|&i| self.workers[i].warm && !self.workers[i].yields)
+            .collect();
+        // The next swap waits until the last one's replacement is ready.
+        let ready = staying
+            .iter()
+            .filter(|&&i| self.routable(i) && !self.failed(i))
+            .count();
+        if !spread || ready < limit && enabled.iter().any(|&i| self.workers[i].yields) {
+            return;
+        }
+        let apart =
+            |p: &Self, a: usize, b: usize| places::apart(&p.workers[a], &p.workers[b], level);
+        let current = self.groups[g].current;
+        let found = staying.iter().rev().copied().find(|&i| {
+            let others = || staying.iter().copied().filter(move |&w| w != i);
+            self.workers[i].count == 0
+                && current != Some(i)
+                && self.routable(i)
+                && others().any(|w| !apart(self, i, w))
+                && cold.iter().any(|&c| others().all(|w| apart(self, c, w)))
+        });
+        if let Some(i) = found {
+            self.workers[i].yields = true;
+        }
+    }
     // Which cold exit to start next. Diversity prefers one apart from every
     // usable warm exit, at the chosen level or else a finer one.
     fn spaced(&self, t: &Tuning, cold: &[usize], enabled: &[usize]) -> usize {
@@ -610,7 +678,7 @@ impl Pool {
         let warm: Vec<usize> = enabled
             .iter()
             .copied()
-            .filter(|&i| self.workers[i].warm && !self.failed(i))
+            .filter(|&i| self.workers[i].warm && !self.failed(i) && !self.workers[i].yields)
             .collect();
         Self::levels(t.spread)
             .find_map(|level| {
@@ -699,6 +767,14 @@ impl Pool {
                         .iter()
                         .any(|c| c.eq_ignore_ascii_case(&self.workers[i].country))
             })
+            .collect();
+        // An exit making way takes new sessions only when no other exit can.
+        let spare = order
+            .iter()
+            .any(|&i| !self.workers[i].yields && eligible(i));
+        let order: Vec<usize> = order
+            .into_iter()
+            .filter(|&i| !spare || !self.workers[i].yields)
             .collect();
         let (mode, t) = (self.mode(g), self.tuning_of(g));
         // Stay on the active exit until it fails. Never move back on our own.
@@ -899,7 +975,14 @@ impl Drop for Lease {
             })
         });
         if let Some(i) = i {
-            p.workers[i].count -= 1
+            p.workers[i].count -= 1;
+            // An idle exit may now go cold: a drained one, or one making way.
+            if p.workers[i].count == 0 {
+                if p.workers[i].draining {
+                    p.event(Some(i), "Routing", "Drained".to_owned());
+                }
+                p.rebalance()
+            }
         }
         self.backend.iter().for_each(|b| b.leave());
     }

@@ -325,6 +325,11 @@ try {
   await visible("Revision conflict");
   await click("Drain exit");
   await visible("Draining fra-02");
+  await visible("Open streams close when the drain window ends");
+  // Its last stream closes on the next refresh, and it stays out of rotation.
+  data.exits.find((e) => e.worker.id === "fra-02").state = "Drained";
+  await page.clock.fastForward(5100);
+  await visible("No worker runs and no streams are open");
   await click("Resume");
   await visible("fra-02 resumed");
   await click("Overview");

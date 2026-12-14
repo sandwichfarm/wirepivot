@@ -230,10 +230,14 @@ const exits = computed(() =>
 );
 const focus = computed(() => exits.value[selected.value]);
 const routable = (e) => ["Ready", "Degraded"].includes(e.state);
+// Drained by hand, whether or not its last streams have closed yet.
+const held = (e) => ["Draining", "Drained"].includes(e.state);
+// Not running: cold, or drained once its last stream closed.
+const asleep = (e) => ["Cold", "Drained"].includes(e.state);
 const ready = computed(() => exits.value.filter(routable));
-// Cold and disabled exits are not expected to carry traffic.
+// Cold, drained and disabled exits are not expected to carry traffic.
 const pool = computed(() =>
-  exits.value.filter((e) => !["Cold", "Disabled"].includes(e.state)),
+  exits.value.filter((e) => !["Cold", "Drained", "Disabled"].includes(e.state)),
 );
 const cold = computed(() => exits.value.filter((e) => e.state === "Cold"));
 const showCold = ref(false);
@@ -766,11 +770,13 @@ async function probe(list) {
     notice.value = "Probe requested. Results refresh every five seconds.";
 }
 async function drain(e) {
-  const action = e.state === "Draining" ? "resume" : "drain";
+  const action = held(e) ? "resume" : "drain";
   if (await sync("change", { action, id: e.id }))
     notice.value =
       action === "drain"
-        ? "Draining " + e.id + ". Existing streams stay connected."
+        ? "Draining " +
+          e.id +
+          ". It takes no new streams, and open ones close after the drain window."
         : e.id + " resumed.";
 }
 // Rotation and health problems, for the gateway or one pool.
@@ -806,9 +812,7 @@ const validation = computed(() => {
   if (
     !exits.value.some(
       (e, i) =>
-        d.enabled[i] &&
-        ["Ready", "Degraded"].includes(e.health) &&
-        e.state !== "Draining",
+        d.enabled[i] && ["Ready", "Degraded"].includes(e.health) && !held(e),
     )
   )
     return "Keep at least one ready exit enabled.";
@@ -1060,8 +1064,8 @@ const tiers = computed(() => {
     e = exits.value;
   return {
     All: o.length,
-    Warm: o.filter((i) => d.enabled[i] && e[i].state !== "Cold").length,
-    Cold: o.filter((i) => d.enabled[i] && e[i].state === "Cold").length,
+    Warm: o.filter((i) => d.enabled[i] && !asleep(e[i])).length,
+    Cold: o.filter((i) => d.enabled[i] && asleep(e[i])).length,
     Off: o.filter((i) => !d.enabled[i]).length,
   };
 });
@@ -1077,8 +1081,7 @@ const rowsInOrder = computed(() => {
         (tier.value === "All" ||
           (tier.value === "Off"
             ? !d.enabled[i]
-            : d.enabled[i] &&
-              (e.state === "Cold") === (tier.value === "Cold"))),
+            : d.enabled[i] && asleep(e) === (tier.value === "Cold"))),
     );
 });
 // With a warm limit, the first enabled exits in order start warm.
@@ -1108,7 +1111,9 @@ function usedBy(s, name) {
 }
 const members = (p) => p.order.map((i) => exits.value[i]);
 function health(list) {
-  const warm = list.filter((e) => !["Cold", "Disabled"].includes(e.state));
+  const warm = list.filter(
+    (e) => !["Cold", "Drained", "Disabled"].includes(e.state),
+  );
   return !list.some(routable)
     ? "Offline"
     : warm.some((e) => e.state !== "Ready")
@@ -2046,7 +2051,7 @@ async function copy() {
               <i
                 v-for="e in members(p)"
                 :class="
-                  e.state === 'Cold'
+                  asleep(e)
                     ? ''
                     : ['Ready', 'Draining'].includes(e.state)
                       ? 'w'
@@ -2472,6 +2477,22 @@ async function copy() {
                   </p>
                 </div>
               </div>
+              <div class="alert cold" v-if="held(focus)">
+                <Pause />
+                <div>
+                  <b>{{
+                    focus.state === "Draining" ? "Draining" : "Drained"
+                  }}</b>
+                  <p>
+                    {{
+                      focus.state === "Draining"
+                        ? "It takes no new streams. Open streams close when the drain window ends."
+                        : "No worker runs and no streams are open."
+                    }}
+                    It stays out of rotation until you resume it.
+                  </p>
+                </div>
+              </div>
               <div class="alert cold" v-if="state(focus) === 'Cold'">
                 <Snowflake />
                 <div>
@@ -2487,7 +2508,9 @@ async function copy() {
                   class="primary"
                   :disabled="
                     checking ||
-                    ['Disabled', 'Draining', 'Cold'].includes(state(focus))
+                    ['Disabled', 'Draining', 'Drained', 'Cold'].includes(
+                      state(focus),
+                    )
                   "
                   @click="probe([focus])"
                 >
@@ -2497,14 +2520,16 @@ async function copy() {
                 </button>
                 <button
                   :disabled="
-                    !['Draining', 'Ready', 'Degraded'].includes(state(focus)) ||
+                    !['Draining', 'Drained', 'Ready', 'Degraded'].includes(
+                      state(focus),
+                    ) ||
                     (routable(focus) && ready.length === 1)
                   "
                   @click="drain(focus)"
                 >
-                  <component
-                    :is="focus.state === 'Draining' ? Play : Pause"
-                  />{{ focus.state === "Draining" ? "Resume" : "Drain exit" }}
+                  <component :is="held(focus) ? Play : Pause" />{{
+                    held(focus) ? "Resume" : "Drain exit"
+                  }}
                 </button>
               </div>
             </section>
@@ -2917,7 +2942,7 @@ async function copy() {
               <div class="meter">
                 <span class="wtier"
                   ><Flame />{{
-                    members(cur).filter((e) => e.state !== "Cold").length
+                    members(cur).filter((e) => !asleep(e)).length
                   }}
                   warm</span
                 >
@@ -2925,7 +2950,7 @@ async function copy() {
                   <i
                     v-for="e in members(cur)"
                     :class="
-                      e.state === 'Cold'
+                      asleep(e)
                         ? ''
                         : ['Ready', 'Draining'].includes(e.state)
                           ? 'w'
@@ -2935,7 +2960,7 @@ async function copy() {
                 </div>
                 <span class="wtier"
                   ><Snowflake />{{
-                    members(cur).filter((e) => e.state === "Cold").length
+                    members(cur).filter(asleep).length
                   }}
                   cold</span
                 >
