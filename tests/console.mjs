@@ -50,9 +50,7 @@ try {
   await span("Longest").fill("1h");
   await visible("shortest time exceeds");
   await span("Shortest").fill("10m");
-  await click("Warm pool");
   await page.getByLabel("Max warm exits").fill("2");
-  await click("Rotation");
   await click("Move b up");
   await click("Move b down");
   await click("Health & limits");

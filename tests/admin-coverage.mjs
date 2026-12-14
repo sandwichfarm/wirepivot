@@ -53,6 +53,11 @@ const page = await browser.newPage({ viewport: { width: 1360, height: 940 } });
 page.setDefaultTimeout(4000);
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
+// Vue reports render errors to the console instead of throwing.
+page.on("console", (m) => {
+  if (m.type() === "error" && !m.text().startsWith("Failed to load resource"))
+    errors.push(m.text());
+});
 const click = (name) => page.getByRole("button", { name, exact: true }).click();
 const visible = (text) => page.getByText(text).first().waitFor();
 const fill = (i, value) => page.locator("input").nth(i).fill(String(value));
@@ -83,6 +88,8 @@ const conf = (name, options) => ({
   buffer: Buffer.from(profile(options)),
 });
 let nextError, delay, response;
+let lastRoute,
+  routeResult = null;
 let lastChange;
 await page.route("**/*", async (route) => {
   const request = route.request();
@@ -102,6 +109,10 @@ await page.route("**/*", async (route) => {
     const status = nextError;
     nextError = null;
     return route.fulfill({ status });
+  }
+  if (path === "/api/route") {
+    lastRoute = request.postDataJSON();
+    return route.fulfill({ json: { rule: routeResult } });
   }
   if (path === "/api/change") {
     lastChange = request.postDataJSON();
@@ -156,6 +167,7 @@ await page.route("**/*", async (route) => {
   if (path === "/api/policy") {
     data.policy = request.postDataJSON();
     data.policy.revision++;
+    data.hits = [...data.policy.rules.map((_, i) => 10 * (i + 1)), 48117];
   }
   return route.fulfill({ json: data });
 });
@@ -268,9 +280,11 @@ try {
   await visible("fra-02 resumed");
   await click("Overview");
   await page.locator(".policyLink").click();
-  for (const i of [1, 2, 3]) await page.getByRole("switch").nth(i).click();
+  const enable = (id) =>
+    page.getByRole("switch", { name: "Enable " + id }).click();
+  for (const id of ["fra-02", "hel-03", "lon-04"]) await enable(id);
   await visible("Keep at least one ready");
-  await page.getByRole("switch").first().click();
+  await enable("ams-01");
   await visible("Enable at least one");
   await click("Discard");
   const policy = (i) => page.locator(".choices > button").nth(i).click();
@@ -302,7 +316,6 @@ try {
   await range("10m", "1d1h1m5s");
   await click("Move fra-02 up");
   await page.getByRole("switch", { name: "Enable lon-04" }).click();
-  await click("Warm pool");
   await page.getByLabel("Max warm exits").fill("2");
   await page.getByRole("switch", { name: "Replace degraded exits" }).click();
   await visible("Cold standby");
@@ -403,6 +416,232 @@ try {
   data.policy.revision = 48;
   await page.clock.fastForward(5100);
   await visible("Revision 48");
+
+  // Pools and rules: group exits, route by rules and test destinations.
+  const flat = structuredClone(data.policy);
+  const side = (name) => page.locator(".side", { hasText: name }).click();
+  const target = (name) =>
+    page.locator(".targets button", { hasText: name }).click();
+  const pick = (name) =>
+    page.locator(".picklist button", { hasText: name }).click();
+  const chip = async (label, value) => {
+    await page.getByLabel(label, { exact: true }).fill(value);
+    await page.keyboard.press("Enter");
+  };
+  const ruleName = page.getByLabel("Name", { exact: true });
+  const poolName = page.getByLabel("Pool name");
+  const deleteButton = page.getByRole("button", {
+    name: "Delete",
+    exact: true,
+  });
+  const defaultRoute = page.getByLabel("Default route", { exact: true });
+  await click("Configuration");
+  await click("Rules");
+  await visible("Group exits into pools");
+  await page.locator(".rule.def", { hasText: "Round robin" }).waitFor();
+  await visible("48,117");
+  await page.getByLabel("Destination", { exact: true }).fill("example.com");
+  await click("Test");
+  await visible("No rule matches");
+  assert.equal(lastRoute.client, null);
+  assert.deepEqual(lastRoute.policy.pools, []);
+  await click("Add rule");
+  await ruleName.fill("  ");
+  await click("Done");
+  await visible("Give each rule a name.");
+  await page.getByRole("button", { name: /^Edit\s*$/ }).click();
+  await visible("Edit rule 1");
+  assert.equal(
+    await page.locator(".targets button", { hasText: "A pool" }).count(),
+    0,
+  );
+  await target("One exit");
+  await pick("fra-02");
+  await page.getByRole("radio").nth(1).check();
+  await ruleName.fill("Pinned");
+  await click("Done");
+  await visible("If down: default route");
+  routeResult = 0;
+  await page.getByLabel("Client IP").fill("10.0.0.1");
+  await click("Test");
+  await visible("Rule 1 · Pinned");
+  assert.equal(lastRoute.client, "10.0.0.1");
+  nextError = 422;
+  await click("Test");
+  await visible("Check the destination, port and client IP");
+  // The first pool takes every exit and becomes the default route.
+  await click("Create a pool");
+  await poolName.press("Escape");
+  await visible("4 exits · Round robin");
+  await click("New pool");
+  await poolName.fill("New pool");
+  await visible("Another pool has this name");
+  await poolName.fill("Tor");
+  await click("Save name");
+  await visible("No exits in this pool yet.");
+  await click("New pool");
+  await poolName.press("Escape");
+  await visible("New pool 2");
+  await deleteButton.click();
+  assert.equal(await page.locator(".side").count(), 2);
+  await side("New pool");
+  assert.ok(await deleteButton.isDisabled());
+  await click("Rename");
+  await poolName.fill("Clearnet");
+  await click("Save name");
+  await page.getByLabel("Move lon-04 to another pool").selectOption("1");
+  await side("Tor");
+  await page.getByLabel("Move an exit here").selectOption("2");
+  await visible("hel-03");
+  await policy(1);
+  await page.getByRole("switch", { name: "Rotate on a schedule" }).click();
+  await range("5m", "20m");
+  await page.getByLabel("Max warm exits").fill("1");
+  await visible("Cold standby");
+  await chip("Health check targets", "check.example.org:443");
+  await page.getByLabel("Probe timeout").fill("9");
+  await visible("Tor: The probe timeout must be shorter");
+  await page.getByLabel("Probe timeout").fill("2");
+  await page.getByLabel("Degraded above").fill("800");
+  await click("New pool");
+  await poolName.fill("Spare");
+  await click("Save name");
+  // Rules send to pools, single exits, the default route or nowhere.
+  await click("Rules");
+  await click("Add rule");
+  await pick("Tor");
+  await chip("Destinations", "*.onion");
+  await chip("Ports", "80");
+  await chip("Clients", "10.0.0.0/8");
+  await chip("Countries", "NL");
+  await page.getByRole("radio").nth(1).check();
+  await ruleName.fill("Onion");
+  await page.locator(".edfoot select").selectOption("0");
+  await click("Done");
+  await visible("If down: default route");
+  await click("Edit Pinned");
+  for (const t of ["A pool", "Default route", "Block", "One exit"])
+    await target(t);
+  await click("Cancel");
+  await click("Edit Onion");
+  await page.getByRole("switch", { name: "Rule on" }).click();
+  await click("Done");
+  await visible("Onion · Off");
+  await click("Move Onion down");
+  await click("Move Onion up");
+  await click("Pools");
+  await side("Tor");
+  await visible("Rule 1");
+  assert.ok(await deleteButton.isDisabled());
+  await click("Rename");
+  await poolName.fill("Tor exits");
+  await click("Save name");
+  await click("Rules");
+  await visible("Tor exits");
+  await defaultRoute.selectOption("-1");
+  await page.locator(".rule.def .fb", { hasText: "—" }).waitFor();
+  await defaultRoute.selectOption("2");
+  await click("Pools");
+  await side("Spare");
+  assert.ok(await deleteButton.isDisabled());
+  await click("Rules");
+  await defaultRoute.selectOption("0");
+  // A rule left pointing at a deleted pool is caught before review.
+  await click("Add rule");
+  await pick("Spare");
+  await ruleName.fill("Temp");
+  await click("Pools");
+  await side("Spare");
+  await deleteButton.click();
+  await click("Rules");
+  await click("Done");
+  await visible("Rule 3 sends to a pool that no longer exists.");
+  await click("Edit Temp");
+  await click("Delete rule");
+  await click("Pools");
+  await click("New pool");
+  await poolName.fill("Spare");
+  await click("Save name");
+  await click("Rules");
+  routeResult = null;
+  await click("Test");
+  await page.locator(".verdict", { hasText: "Clearnet" }).waitFor();
+  await click("Review changes");
+  for (const t of [
+    "New pool Clearnet",
+    "New pool Tor exits",
+    "New pool Spare",
+    "Rule 2",
+    "Random, 5m–20m · warm 1 · checks 5s/2s/2/2/800 · check.example.org:443",
+  ])
+    await visible(t);
+  data.active = ["lon-04"];
+  await click("Apply revision 49");
+  await visible("Revision 49 applied");
+  assert.deepEqual(
+    data.policy.pools.map((p) => [p.name, p.exits]),
+    [
+      ["Clearnet", ["ams-01", "fra-02"]],
+      ["Tor exits", ["lon-04", "hel-03"]],
+      ["Spare", []],
+    ],
+  );
+  assert.deepEqual(data.policy.default_route, { pool: "Clearnet" });
+  assert.deepEqual(data.policy.rules[0].to, { pool: "Tor exits" });
+  assert.equal(data.policy.pools[1].rotation.min, 300);
+  await visible("Exits by pool");
+  await visible("3 pools · 2 rules");
+  await visible("Unused");
+  await visible("Active");
+  // Hits belong to applied rules. An edited rule shows none.
+  await click("Configuration");
+  await click("Rules");
+  await page.locator(".hits", { hasText: "20" }).waitFor();
+  await click("Edit Pinned");
+  await ruleName.fill("Pinned exit");
+  await target("Default route");
+  await click("Done");
+  await page.locator(".hits", { hasText: "—" }).waitFor();
+  await click("Pools");
+  await side("Tor exits");
+  await visible("Active");
+  await policy(2);
+  await page.getByLabel("Move hel-03 to another pool").selectOption("0");
+  await side("Spare");
+  await deleteButton.click();
+  await click("Review changes");
+  for (const t of [
+    "Pool Tor exits",
+    "Members of Tor exits",
+    "Removed pool Spare",
+    "Pinned exit: anything → Default route",
+  ])
+    await visible(t);
+  await click("Discard");
+  // Deleting the last pool returns every exit to one rotation.
+  await click("Rules");
+  for (const name of ["Onion", "Pinned"]) {
+    await click("Edit " + name);
+    await click("Delete rule");
+  }
+  await click("Pools");
+  await side("Spare");
+  await deleteButton.click();
+  await side("Tor exits");
+  for (const id of ["lon-04", "hel-03"])
+    await page.getByLabel("Move " + id + " to another pool").selectOption("0");
+  await deleteButton.click();
+  await deleteButton.click();
+  await visible("All exits");
+  await click("Review changes");
+  await visible("Removed pool Clearnet");
+  await visible("Default routeClearnetAll exits");
+  await click("Discard");
+  data.policy = { ...flat, revision: data.policy.revision + 1 };
+  data.hits = [48117];
+  data.active = [];
+  await page.clock.fastForward(5100);
+  await visible("Revision 50");
   for (const status of [200, 403]) {
     delay = true;
     const pending = page.waitForRequest("**/api/status");

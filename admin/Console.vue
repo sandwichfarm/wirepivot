@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onUnmounted } from "vue";
 import Suggest from "./Suggest.vue";
+import Chips from "./Chips.vue";
 import {
   readProfile,
   guess,
@@ -47,6 +48,10 @@ import {
   Upload,
   X,
   FileWarning,
+  Layers,
+  Ban,
+  Server,
+  CornerDownRight,
 } from "lucide-vue-next";
 const page = ref("Overview");
 const tabs = [
@@ -135,7 +140,7 @@ const draft = ref(null),
   rev = ref(0),
   saved = ref(null),
   notice = ref(""),
-  section = ref("Rotation");
+  section = ref("Pools");
 const live = computed(() => saved.value);
 const selected = ref(0),
   filter = ref("All"),
@@ -193,24 +198,57 @@ const rows = computed(() =>
   snapshot.value.events.map(([time, ...rest]) => [stamp(time), ...rest]),
 );
 const decimal = (n) => n.toLocaleString("en-US");
+// A pool's rotation and health keys, shared with the gateway's own tuning.
+const own = [
+  "schedule",
+  "warm",
+  "interval",
+  "timeout",
+  "passes",
+  "failures",
+  "slow",
+];
+const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
 function unpack(p, list) {
+  const at = (id) => list.findIndex((e) => e.id === id);
   return {
     ...p.tuning,
     min: format(p.tuning.min),
     max: format(p.tuning.max),
     policy: modes.indexOf(p.policy),
-    order: p.order.map((id) => list.findIndex((e) => e.id === id)),
+    order: p.order.map(at),
     enabled: list.map((e) => !p.disabled.includes(e.id)),
+    pools: (p.pools || []).map((pool) => ({
+      name: pool.name,
+      policy: modes.indexOf(pool.policy),
+      ...pool.rotation,
+      min: format(pool.rotation.min),
+      max: format(pool.rotation.max),
+      probes: pool.probes,
+      order: pool.exits.map(at),
+    })),
+    rules: p.rules || [],
+    route: p.default_route,
   };
 }
 function pack() {
-  const { policy, order, enabled, min, max, ...tuning } = draft.value;
+  const { policy, order, enabled, min, max, pools, rules, route, ...tuning } =
+    draft.value;
   return {
     revision: rev.value,
     policy: modes[policy],
     tuning: { ...tuning, min: parse(min), max: parse(max) },
     order: order.map((i) => exits.value[i].id),
     disabled: exits.value.filter((_, i) => !enabled[i]).map((e) => e.id),
+    pools: pools.map((p) => ({
+      name: p.name,
+      policy: modes[p.policy],
+      rotation: { ...pick(p, own), min: parse(p.min), max: parse(p.max) },
+      probes: p.probes,
+      exits: p.order.map((i) => exits.value[i].id),
+    })),
+    rules,
+    default_route: route,
   };
 }
 let timer,
@@ -493,7 +531,7 @@ function signOut() {
   selected.value = 0;
   rev.value = 0;
   page.value = "Overview";
-  section.value = "Rotation";
+  section.value = "Pools";
 }
 async function request(path, data) {
   const r = await fetch("/api/" + path, {
@@ -509,6 +547,10 @@ async function request(path, data) {
       data.change.action === "import"
         ? "The gateway refused the import. A profile may already be in the pool with the same key and peer, or a SOCKS address may be taken."
         : "Check the exit ID, SOCKS address and credentials or profile. IDs and addresses must be unique, and so must each WireGuard key and peer pair.",
+    );
+  if (path === "route" && r.status === 422)
+    throw Error(
+      "Check the destination, port and client IP, and the problems listed below.",
     );
   if (path === "endpoint" && r.status === 422)
     throw Error(
@@ -563,6 +605,7 @@ async function sync(action, body) {
       rev.value = data.policy.revision;
       saved.value = unpack(data.policy, exits.value);
       draft.value = clone(live.value);
+      ruleEdit.value = renaming.value = null;
       if (action !== "policy") previous.value = null;
     }
     clearInterval(timer);
@@ -594,7 +637,7 @@ function inspect(i) {
   go("Exits");
 }
 function configure() {
-  section.value = "Rotation";
+  section.value = "Pools";
   go("Configuration");
 }
 async function probe(list) {
@@ -614,20 +657,10 @@ async function drain(e) {
         ? "Draining " + e.id + ". Existing streams stay connected."
         : e.id + " resumed.";
 }
-const validation = computed(() => {
-  const d = draft.value;
-  if (!d.enabled.includes(true)) return "Enable at least one exit.";
+// Rotation and health problems, for the gateway or one pool.
+function rotationProblem(d, keys) {
   if (
-    !exits.value.some(
-      (e, i) =>
-        d.enabled[i] &&
-        ["Ready", "Degraded"].includes(e.health) &&
-        e.state !== "Draining",
-    )
-  )
-    return "Keep at least one ready exit enabled.";
-  if (
-    Object.keys(fields).some(
+    keys.some(
       (k) => !Number.isInteger(d[k]) || d[k] < (optional.includes(k) ? 0 : 1),
     )
   )
@@ -640,9 +673,79 @@ const validation = computed(() => {
   }
   if (d.timeout >= d.interval)
     return "The probe timeout must be shorter than the interval.";
+  return "";
+}
+const validation = computed(() => {
+  const d = draft.value;
+  if (!d.enabled.includes(true)) return "Enable at least one exit.";
+  if (
+    !exits.value.some(
+      (e, i) =>
+        d.enabled[i] &&
+        ["Ready", "Degraded"].includes(e.health) &&
+        e.state !== "Draining",
+    )
+  )
+    return "Keep at least one ready exit enabled.";
+  for (const p of d.pools) {
+    const problem = rotationProblem(p, own.slice(1));
+    if (problem) return p.name + ": " + problem;
+  }
+  if (d.rules.some((r) => !r.name.trim())) return "Give each rule a name.";
+  const gone = d.rules.findIndex(
+    (r) => r.to.pool && !d.pools.some((p) => p.name === r.to.pool),
+  );
+  if (gone >= 0)
+    return "Rule " + (gone + 1) + " sends to a pool that no longer exists.";
+  const problem = rotationProblem(d, Object.keys(fields));
+  if (problem) return problem;
   if (d.limit > d.total) return "The per-exit limit exceeds the gateway limit.";
   return "";
 });
+const strategy = (p) =>
+  policies[p.policy][0] +
+  (p.policy === 1 && p.schedule ? ", " + p.min + "–" + p.max : "");
+// A pool's settings and members, one line each, for the review.
+const poolLines = (p) => [
+  strategy(p) +
+    " · warm " +
+    (p.warm || "all") +
+    " · checks " +
+    [
+      p.interval + "s",
+      p.timeout + "s",
+      p.passes,
+      p.failures,
+      p.slow || "off",
+    ].join("/") +
+    (p.probes.length ? " · " + p.probes.join(", ") : ""),
+  p.order.map((i) => exits.value[i].id).join(", ") || "No exits",
+];
+const routeName = (to) =>
+  to === "default"
+    ? "Default route"
+    : to === "block"
+      ? "Block"
+      : (to.pool ?? to.exit);
+function ruleLine(r) {
+  const where = [
+    r.hosts.join(", "),
+    r.ports.length ? "port " + r.ports.join(", ") : "",
+    r.clients.length ? "client " + r.clients.join(", ") : "",
+  ].filter(Boolean);
+  return (
+    r.name +
+    ": " +
+    (where.join(" · ") || "anything") +
+    " → " +
+    routeName(r.to) +
+    (r.countries.length
+      ? " (" + r.countries.join(", ").toUpperCase() + ")"
+      : "") +
+    (r.fallback ? " · default route if down" : "") +
+    (r.off ? " · off" : "")
+  );
+}
 const changes = computed(() => {
   const d = draft.value,
     l = live.value,
@@ -664,31 +767,61 @@ const changes = computed(() => {
       .map((i) => exits.value[i].id + (s.enabled[i] ? "" : " (off)"))
       .join(" → ");
   if (order(l) !== order(d)) out.push(["Exit order", order(l), order(d)]);
+  const pools = new Set([...l.pools, ...d.pools].map((p) => p.name));
+  for (const name of pools) {
+    const [a, b] = [l, d].map((s) => s.pools.find((p) => p.name === name));
+    if (!a) out.push(["New pool " + name, "—", poolLines(b).join(" · ")]);
+    else if (!b)
+      out.push(["Removed pool " + name, poolLines(a).join(" · "), "—"]);
+    else
+      poolLines(a).forEach((x, k) => {
+        const y = poolLines(b)[k];
+        if (x !== y) out.push([(k ? "Members of " : "Pool ") + name, x, y]);
+      });
+  }
+  for (let i = 0; i < Math.max(l.rules.length, d.rules.length); i++) {
+    const [x, y] = [l, d].map((s) => (s.rules[i] ? ruleLine(s.rules[i]) : "—"));
+    if (x !== y) out.push(["Rule " + (i + 1), x, y]);
+  }
+  const fallback = (to) => (to === "default" ? "All exits" : routeName(to));
+  if (fallback(l.route) !== fallback(d.route))
+    out.push(["Default route", fallback(l.route), fallback(d.route)]);
   return out;
 });
-// Move the exit at position `from` to position `to` in the draft order.
+// The pool being edited, or the gateway itself when there are no pools.
+const poolSel = ref(0);
+const pi = computed(() =>
+  draft.value.pools.length
+    ? Math.min(poolSel.value, draft.value.pools.length - 1)
+    : -1,
+);
+const cur = computed(() =>
+  pi.value < 0 ? draft.value : draft.value.pools[pi.value],
+);
+// Move the exit at position `from` to position `to` in the current order.
 function move(from, to) {
-  const a = draft.value.order;
+  const a = cur.value.order;
   a.splice(Math.max(0, Math.min(to, a.length - 1)), 0, ...a.splice(from, 1));
 }
-const large = computed(() => exits.value.length > LARGE);
+const large = computed(() => cur.value.order.length > LARGE);
 const query = ref(""),
   tier = ref("All"),
   position = ref(null);
 const tiers = computed(() => {
   const d = draft.value,
+    o = cur.value.order,
     e = exits.value;
   return {
-    All: d.order.length,
-    Warm: d.order.filter((i) => d.enabled[i] && e[i].state !== "Cold").length,
-    Cold: d.order.filter((i) => d.enabled[i] && e[i].state === "Cold").length,
-    Off: d.order.filter((i) => !d.enabled[i]).length,
+    All: o.length,
+    Warm: o.filter((i) => d.enabled[i] && e[i].state !== "Cold").length,
+    Cold: o.filter((i) => d.enabled[i] && e[i].state === "Cold").length,
+    Off: o.filter((i) => !d.enabled[i]).length,
   };
 });
 const rowsInOrder = computed(() => {
   const d = draft.value,
     q = query.value.trim().toLowerCase();
-  return d.order
+  return cur.value.order
     .map((i, j) => ({ i, j, e: exits.value[i] }))
     .filter(
       ({ i, e }) =>
@@ -703,12 +836,188 @@ const rowsInOrder = computed(() => {
 });
 // With a warm limit, the first enabled exits in order start warm.
 const standby = computed(() => {
-  const d = draft.value;
-  if (!d.warm || query.value || tier.value !== "All") return -1;
+  const c = cur.value;
+  if (!c.warm || query.value || tier.value !== "All") return -1;
   let seen = 0;
-  const j = d.order.findIndex((i) => d.enabled[i] && ++seen > d.warm);
-  return j;
+  return c.order.findIndex((i) => draft.value.enabled[i] && ++seen > c.warm);
 });
+// Overview rows, grouped by pool when there are pools.
+const groups = computed(() =>
+  live.value.pools.length
+    ? live.value.pools.map((p) => [
+        p,
+        shown.value.filter(([, i]) => p.order.includes(i)),
+      ])
+    : [[null, shown.value]],
+);
+// Pools: which pool holds an exit, who uses a pool, and edits to the set.
+const poolOf = (s, i) => s.pools.find((p) => p.order.includes(i));
+function usedBy(s, name) {
+  const out = s.rules
+    .map((r, i) => (r.to.pool === name ? "Rule " + (i + 1) : ""))
+    .filter(Boolean);
+  if (s.route.pool === name) out.unshift("Default route");
+  return out;
+}
+const members = (p) => p.order.map((i) => exits.value[i]);
+function health(list) {
+  const warm = list.filter((e) => !["Cold", "Disabled"].includes(e.state));
+  return !list.some(routable)
+    ? "Offline"
+    : warm.some((e) => e.state !== "Ready")
+      ? "Degraded"
+      : "Healthy";
+}
+function newPool() {
+  const d = draft.value;
+  const keys = [...own, "policy", "min", "max"];
+  let name = "New pool",
+    n = 1;
+  while (d.pools.some((p) => p.name === name)) name = "New pool " + ++n;
+  d.pools.push({
+    name,
+    ...pick(d, keys),
+    probes: [],
+    order: d.pools.length ? [] : [...d.order],
+  });
+  if (d.pools.length === 1) d.route = { pool: name };
+  poolSel.value = d.pools.length - 1;
+  section.value = "Pools";
+  renaming.value = { value: name };
+}
+const renaming = ref(null);
+// Pool names stay unique, so rules keep pointing at the pool they named.
+const nameTaken = computed(() => {
+  const v = renaming.value.value.trim();
+  return draft.value.pools.some((p) => p !== cur.value && p.name === v);
+});
+function rename() {
+  const d = draft.value,
+    p = cur.value,
+    name = renaming.value.value.trim();
+  renaming.value = null;
+  for (const r of d.rules) if (r.to.pool === p.name) r.to = { pool: name };
+  if (d.route.pool === p.name) d.route = { pool: name };
+  p.name = name;
+}
+const canDelete = computed(() => {
+  const d = draft.value,
+    p = cur.value;
+  return (
+    !usedBy({ ...d, route: "block" }, p.name).length &&
+    (d.pools.length === 1 || (!p.order.length && d.route.pool !== p.name))
+  );
+});
+function deletePool() {
+  const d = draft.value;
+  const [p] = d.pools.splice(pi.value, 1);
+  if (!d.pools.length) {
+    Object.assign(d, pick(p, [...own, "policy", "min", "max"]));
+    d.order = [...p.order];
+    d.route = "default";
+  }
+}
+// Move exit `i` from its pool to the end of pool `to`.
+function moveExit(i, to) {
+  const d = draft.value,
+    from = poolOf(d, i);
+  from.order.splice(from.order.indexOf(i), 1);
+  d.pools[to].order.push(i);
+}
+const outsiders = computed(() =>
+  draft.value.order.filter((i) => !cur.value.order.includes(i)),
+);
+// Rules: one draft rule is edited at a time and written back on Done.
+const ruleEdit = ref(null);
+function editRule(i) {
+  const d = draft.value;
+  ruleEdit.value = {
+    at: i,
+    position: i < 0 ? d.rules.length : i,
+    rule:
+      i < 0
+        ? {
+            name: "",
+            off: false,
+            hosts: [],
+            ports: [],
+            clients: [],
+            countries: [],
+            to: d.pools.length ? { pool: d.pools[0].name } : "block",
+            fallback: false,
+          }
+        : clone(d.rules[i]),
+  };
+  window.scrollTo(0, 0);
+}
+const icons = {
+  pool: Layers,
+  exit: Server,
+  default: CornerDownRight,
+  block: Ban,
+};
+const kind = (to) => (to.pool ? "pool" : to.exit ? "exit" : to);
+function sendTo(k) {
+  const r = ruleEdit.value.rule;
+  r.to =
+    k === "pool"
+      ? { pool: draft.value.pools[0].name }
+      : k === "exit"
+        ? { exit: exits.value[0].id }
+        : k;
+  if (k !== "pool") r.countries = [];
+  if (!["pool", "exit"].includes(k)) r.fallback = false;
+}
+function doneRule() {
+  const { at, position, rule } = ruleEdit.value;
+  const list = draft.value.rules;
+  rule.name = rule.name.trim();
+  if (at >= 0) list.splice(at, 1);
+  list.splice(position, 0, rule);
+  ruleEdit.value = null;
+}
+function deleteRule() {
+  draft.value.rules.splice(ruleEdit.value.at, 1);
+  ruleEdit.value = null;
+}
+function moveRule(i, to) {
+  const list = draft.value.rules;
+  list.splice(to, 0, ...list.splice(i, 1));
+}
+// Hits count only for a rule unchanged since it was applied.
+function hits(r) {
+  const k = live.value.rules.findIndex(
+    (x) => JSON.stringify(x) === JSON.stringify(r),
+  );
+  return k < 0 ? "—" : decimal(snapshot.value.hits[k]);
+}
+const targets = [
+  ["pool", Layers, "A pool", "Rotate inside a group of exits"],
+  ["exit", Server, "One exit", "Pin to a single exit"],
+  [
+    "default",
+    CornerDownRight,
+    "Default route",
+    "Stop here and skip later rules",
+  ],
+  ["block", Ban, "Block", "Refuse the connection"],
+];
+// Test a destination against the draft. The gateway matches; nothing is sent.
+const tester = ref({ host: "", port: 443, client: "", result: null });
+async function testRoute() {
+  const t = tester.value;
+  try {
+    const { rule } = await request("route", {
+      policy: pack(),
+      host: t.host.trim(),
+      port: t.port,
+      client: t.client.trim() || null,
+    });
+    t.result = { rule };
+  } catch (e) {
+    t.result = { error: e.message };
+  }
+}
 function editPosition(j) {
   position.value = { j, value: String(j + 1) };
 }
@@ -718,18 +1027,19 @@ function placeAt() {
   if (/^\d+$/.test(value.trim())) move(j, Number(value) - 1);
 }
 function choosePolicy(i) {
-  draft.value.policy = i;
+  cur.value.policy = i;
 }
 function reset() {
   draft.value = clone(live.value);
-  section.value = "Rotation";
+  ruleEdit.value = renaming.value = null;
+  section.value = "Pools";
   notice.value = "";
 }
 async function save() {
   const old = clone(live.value);
   if (await sync("policy", pack())) {
     previous.value = old;
-    section.value = "Rotation";
+    section.value = "Pools";
     go("Overview");
     notice.value =
       "Revision " + rev.value + " applied. Open streams kept their exits.";
@@ -1260,11 +1570,22 @@ async function copy() {
               >
             </div>
             <div>
-              <span>Rotation strategy</span
-              ><button class="plain policyLink" @click="configure">
-                {{ policies[live.policy][0] }} <ChevronRight />
+              <span>{{
+                live.pools.length ? "Routing" : "Rotation strategy"
+              }}</span><button class="plain policyLink" @click="configure">
+                {{
+                  live.pools.length
+                    ? live.pools.length +
+                      (live.pools.length === 1 ? " pool · " : " pools · ") +
+                      live.rules.length +
+                      (live.rules.length === 1 ? " rule" : " rules")
+                    : policies[live.policy][0]
+                }}
+                <ChevronRight />
               </button>
-              <small v-if="live.policy === 1 && live.schedule" class="schedule"
+              <small
+                v-if="!live.pools.length && live.policy === 1 && live.schedule"
+                class="schedule"
                 >Reconnects each connection after {{ live.min }}–{{
                   live.max
                 }}</small
@@ -1351,9 +1672,48 @@ async function copy() {
             </div>
           </div>
         </section>
+        <div class="ptiles" v-if="live.pools.length">
+          <div class="panel ptile" v-for="p in live.pools">
+            <div class="flex">
+              <span class="ic"><Layers /></span><b>{{ p.name }}</b
+              ><span class="badge right" :class="health(members(p))"
+                ><i />{{ health(members(p)) }}</span
+              >
+            </div>
+            <div class="meta">
+              <span
+                >Connections<strong>{{
+                  decimal(members(p).reduce((n, e) => n + e.count, 0))
+                }}</strong></span
+              ><span
+                >Ready<strong
+                  >{{ members(p).filter(routable).length }} /
+                  {{ p.order.length }}</strong
+                ></span
+              >
+            </div>
+            <div class="bar">
+              <i
+                v-for="e in members(p)"
+                :class="
+                  e.state === 'Cold'
+                    ? ''
+                    : ['Ready', 'Draining'].includes(e.state)
+                      ? 'w'
+                      : 'd'
+                "
+              />
+            </div>
+            <div class="meta">
+              <small>{{ strategy(p) }}</small><small>{{
+                usedBy(live, p.name).join(", ") || "Unused"
+              }}</small>
+            </div>
+          </div>
+        </div>
         <section class="panel">
           <div class="heading">
-            <h2>Exit pool</h2>
+            <h2>{{ live.pools.length ? "Exits by pool" : "Exit pool" }}</h2>
             <span class="sub">Updated {{ stamp(snapshot.now) }} UTC</span
             ><button class="plain right link" @click="go('Exits')">
               Manage exits <ArrowRight />
@@ -1363,34 +1723,48 @@ async function copy() {
             <span>Exit</span><span>Status</span><span>Connections</span
             ><span>Latency</span><span>Health · 1h</span>
           </div>
-          <button class="row plain" v-for="[e, i] in shown" @click="inspect(i)">
-            <span class="identity"
-              ><b :class="'flag ' + e.cc" :data-cc="e.cc" /><span
-                ><code>{{ e.id }}</code
-                ><small>{{ e.city }}</small></span
-              ></span
+          <template v-for="[g, list] in groups">
+            <div class="grouprow" v-if="g">
+              <span class="pchip pool"><Layers />{{ g.name }}</span
+              ><b
+                >{{ g.order.length }}
+                {{ g.order.length === 1 ? "exit" : "exits" }}</b
+              >{{ strategy(g)
+              }}<span class="right">{{ usedBy(live, g.name).join(", ") }}</span>
+            </div>
+            <button
+              class="row plain"
+              v-for="[e, i] in list"
+              @click="inspect(i)"
             >
-            <span class="badge" :class="state(e)"
-              ><Snowflake v-if="state(e) === 'Cold'" /><i v-else />{{
-                state(e)
-              }}</span
-            >
-            <span class="load"
-              >{{ count(e)
-              }}<span
-                ><b
-                  :style="{
-                    width: Math.min((count(e) / live.limit) * 100, 100) + '%',
-                  }" /></span
-            ></span>
-            <span class="ms">{{ e.ms === null ? "—" : e.ms + " ms" }}</span>
-            <span class="checks"
-              ><i v-for="bin in checks[i]" :class="bin"
-            /></span>
-            <ChevronRight class="arrow" />
-          </button>
+              <span class="identity"
+                ><b :class="'flag ' + e.cc" :data-cc="e.cc" /><span
+                  ><code>{{ e.id }}</code
+                  ><small>{{ e.city }}</small></span
+                ></span
+              >
+              <span class="badge" :class="state(e)"
+                ><Snowflake v-if="state(e) === 'Cold'" /><i v-else />{{
+                  state(e)
+                }}</span
+              >
+              <span class="load"
+                >{{ count(e)
+                }}<span
+                  ><b
+                    :style="{
+                      width: Math.min((count(e) / live.limit) * 100, 100) + '%',
+                    }" /></span
+              ></span>
+              <span class="ms">{{ e.ms === null ? "—" : e.ms + " ms" }}</span>
+              <span class="checks"
+                ><i v-for="bin in checks[i]" :class="bin"
+              /></span>
+              <ChevronRight class="arrow" />
+            </button>
+          </template>
           <button
-            v-if="large && cold.length"
+            v-if="exits.length > LARGE && cold.length"
             class="row plain coldsum"
             @click="showCold = !showCold"
           >
@@ -1823,7 +2197,7 @@ async function copy() {
         <div class="sections">
           <button
             class="plain"
-            v-for="s in ['Rotation', 'Warm pool', 'Health & limits', 'Review']"
+            v-for="s in ['Pools', 'Rules', 'Health & limits', 'Review']"
             :aria-pressed="section === s"
             @click="switchSection(s)"
           >
@@ -1833,315 +2207,901 @@ async function copy() {
             }}</span>
           </button>
         </div>
-        <div class="config" v-if="['Rotation', 'Warm pool'].includes(section)">
-          <section class="panel padded" v-if="section === 'Rotation'">
-            <h2>Rotation strategy</h2>
-            <p>How should new connections be spread across warm exits?</p>
-            <div class="choices">
-              <template v-for="([name, icon, desc], i) in policies">
-                <button
-                  :aria-pressed="draft.policy === i"
-                  :class="{ open: draft.policy === i && i > 0 }"
-                  @click="choosePolicy(i)"
+        <div class="split pools" v-if="section === 'Pools'">
+          <aside class="panel">
+            <div class="heading">
+              <h2>Pools</h2>
+              <small class="right">{{ exits.length }} exits</small>
+            </div>
+            <button
+              v-if="!draft.pools.length"
+              class="plain side"
+              aria-pressed="true"
+            >
+              <span class="ic"><Layers /></span
+              ><span
+                ><b>All exits</b
+                ><small>{{ strategy(draft) }} · no pools</small></span
+              >
+            </button>
+            <button
+              v-for="(p, k) in draft.pools"
+              class="plain side"
+              :aria-pressed="pi === k"
+              @click="
+                poolSel = k;
+                renaming = null;
+              "
+            >
+              <span class="ic"><Layers /></span
+              ><span
+                ><b>{{ p.name }}</b
+                ><small
+                  >{{ p.order.length }}
+                  {{ p.order.length === 1 ? "exit" : "exits" }} ·
+                  {{ strategy(p) }}</small
+                ></span
+              ><span class="badge right" :class="health(members(p))"
+                ><i />{{ members(p).filter(routable).length }} ready</span
+              >
+            </button>
+            <div class="newp">
+              <button @click="newPool"><Plus /> New pool</button>
+            </div>
+          </aside>
+          <div>
+            <section class="panel padded">
+              <div class="flex pool-head" v-if="pi >= 0">
+                <span class="ic"><Layers /></span>
+                <form
+                  v-if="renaming"
+                  class="flex rename"
+                  @submit.prevent="rename"
                 >
-                  <component :is="icon" /><span
-                    ><b>{{ name }}</b
-                    ><small>{{ desc }}</small></span
-                  ><i class="right radio" />
-                </button>
-                <div class="nested" v-if="draft.policy === i && i === 1">
-                  <div class="opt">
-                    <button
-                      class="plain toggle"
-                      role="switch"
-                      aria-label="Rotate on a schedule"
-                      :aria-checked="draft.schedule"
-                      @click="draft.schedule = !draft.schedule"
-                    >
-                      <i />
-                    </button>
-                    <div>
-                      <b>Rotate on a schedule</b
-                      ><small
-                        >Close each connection after a random time in this
-                        range. The client reconnects and gets a fresh random
-                        exit, so long-lived sessions change IP too.</small
+                  <input
+                    v-model="renaming.value"
+                    aria-label="Pool name"
+                    maxlength="32"
+                    v-focus
+                    @keydown.esc="renaming = null"
+                  /><button
+                    class="primary"
+                    :disabled="!renaming.value.trim() || nameTaken"
+                  >
+                    Save name
+                  </button>
+                  <small class="taken" v-if="nameTaken"
+                    >Another pool has this name</small
+                  >
+                </form>
+                <template v-else>
+                  <h2>{{ cur.name }}</h2>
+                  <span class="tag" v-for="u in usedBy(draft, cur.name)">{{
+                    u
+                  }}</span>
+                  <button
+                    class="plain link right"
+                    @click="renaming = { value: cur.name }"
+                  >
+                    <Pencil />Rename
+                  </button>
+                  <button
+                    class="plain remove-exit"
+                    :disabled="!canDelete"
+                    :title="
+                      canDelete
+                        ? ''
+                        : 'Move its exits out and remove the rules that use it first'
+                    "
+                    @click="deletePool"
+                  >
+                    <Trash2 />Delete
+                  </button>
+                </template>
+              </div>
+              <h2 v-else>All exits</h2>
+              <h3>Rotation strategy</h3>
+              <p>
+                How should new connections be spread across warm exits{{
+                  pi >= 0 ? " in this pool" : ""
+                }}?
+              </p>
+              <div class="choices">
+                <template v-for="([name, icon, desc], i) in policies">
+                  <button
+                    :aria-pressed="cur.policy === i"
+                    :class="{ open: cur.policy === i && i > 0 }"
+                    @click="choosePolicy(i)"
+                  >
+                    <component :is="icon" /><span
+                      ><b>{{ name }}</b
+                      ><small>{{ desc }}</small></span
+                    ><i class="right radio" />
+                  </button>
+                  <div class="nested" v-if="cur.policy === i && i === 1">
+                    <div class="opt">
+                      <button
+                        class="plain toggle"
+                        role="switch"
+                        aria-label="Rotate on a schedule"
+                        :aria-checked="cur.schedule"
+                        @click="cur.schedule = !cur.schedule"
                       >
+                        <i />
+                      </button>
+                      <div>
+                        <b>Rotate on a schedule</b
+                        ><small
+                          >Close each connection after a random time in this
+                          range. The client reconnects and gets a fresh random
+                          exit, so long-lived sessions change IP too.</small
+                        >
+                      </div>
                     </div>
+                    <template v-if="cur.schedule">
+                      <div class="inputs range">
+                        <label v-for="k in ['min', 'max']"
+                          >{{ spans[k]
+                          }}<span><input v-model.trim="cur[k]" /></span
+                        ></label>
+                      </div>
+                      <div class="hint">
+                        <Clock3 />Accepts 45s, 10m, 1h30m or 2h. Each connection
+                        gets its own random time, so they don’t all reconnect at
+                        once.
+                      </div>
+                    </template>
                   </div>
-                  <template v-if="draft.schedule">
-                    <div class="inputs range">
-                      <label v-for="k in ['min', 'max']"
-                        >{{ spans[k]
-                        }}<span><input v-model.trim="draft[k]" /></span
-                      ></label>
+                  <div class="nested" v-if="cur.policy === i && i === 2">
+                    <div class="opt">
+                      <button
+                        class="plain toggle"
+                        role="switch"
+                        aria-label="Also switch when degraded"
+                        :aria-checked="draft.degraded"
+                        @click="draft.degraded = !draft.degraded"
+                      >
+                        <i />
+                      </button>
+                      <div>
+                        <b>Also switch when degraded</b
+                        ><small
+                          >Move new connections off the active exit as soon as
+                          it degrades, without waiting for it to go down. This
+                          also lets the warm pool replace degraded exits.</small
+                        >
+                      </div>
                     </div>
                     <div class="hint">
-                      <Clock3 />Accepts 45s, 10m, 1h30m or 2h. Each connection
-                      gets its own random time, so they don’t all reconnect at
-                      once.
-                    </div>
-                  </template>
-                </div>
-                <div class="nested" v-if="draft.policy === i && i === 2">
-                  <div class="opt">
-                    <button
-                      class="plain toggle"
-                      role="switch"
-                      aria-label="Also switch when degraded"
-                      :aria-checked="draft.degraded"
-                      @click="draft.degraded = !draft.degraded"
-                    >
-                      <i />
-                    </button>
-                    <div>
-                      <b>Also switch when degraded</b
-                      ><small
-                        >Move new connections off the active exit as soon as it
-                        degrades, without waiting for it to go down. This also
-                        lets the warm pool replace degraded exits.</small
-                      >
+                      <Info />The active exit keeps its place after a switch. It
+                      doesn’t move back on its own when the old exit recovers.
                     </div>
                   </div>
-                  <div class="hint">
-                    <Info />The active exit keeps its place after a switch. It
-                    doesn’t move back on its own when the old exit recovers.
+                </template>
+              </div>
+              <div class="hint" v-if="large">
+                <Info />Lists with more than {{ LARGE }} exits have a filter,
+                move to top and bottom, and a position you can type.
+              </div>
+            </section>
+            <section class="panel padded">
+              <h2>Warm pool</h2>
+              <p>
+                Load many exits but keep only some tunnels running. Cold exits
+                use no worker and send no probes.
+              </p>
+              <div class="inputs">
+                <label
+                  >Max warm exits<span
+                    ><input
+                      type="number"
+                      min="0"
+                      v-model.number="cur.warm"
+                    /><span class="unit">of {{ cur.order.length }}</span></span
+                  ></label
+                >
+                <label
+                  >Exits loaded<span
+                    ><input :value="cur.order.length" disabled /><span
+                      class="unit"
+                      >profiles</span
+                    ></span
+                  ></label
+                >
+              </div>
+              <div class="meter">
+                <span class="wtier"
+                  ><Flame />{{
+                    members(cur).filter((e) => e.state !== "Cold").length
+                  }}
+                  warm</span
+                >
+                <div class="bar">
+                  <i
+                    v-for="e in members(cur)"
+                    :class="
+                      e.state === 'Cold'
+                        ? ''
+                        : ['Ready', 'Draining'].includes(e.state)
+                          ? 'w'
+                          : 'd'
+                    "
+                  />
+                </div>
+                <span class="wtier"
+                  ><Snowflake />{{
+                    members(cur).filter((e) => e.state === "Cold").length
+                  }}
+                  cold</span
+                >
+              </div>
+              <div class="opt sub-opt">
+                <button
+                  class="plain toggle"
+                  role="switch"
+                  aria-label="Replace degraded exits"
+                  :aria-checked="draft.degraded"
+                  @click="draft.degraded = !draft.degraded"
+                >
+                  <i />
+                </button>
+                <div>
+                  <b>Replace degraded exits</b
+                  ><small
+                    >Start a cold exit when a warm exit degrades, not only when
+                    it goes down. Degraded means a failed probe that hasn’t yet
+                    removed the exit, or probes slower than the limit under
+                    Health. Failover uses the same setting.</small
+                  >
+                </div>
+              </div>
+              <template v-if="pi < 0">
+                <h3>When a warm exit fails</h3>
+                <div class="flow">
+                  <div>
+                    <b>1 · Fails</b>It stops getting new connections. Open ones
+                    stay.
+                  </div>
+                  <ArrowRight />
+                  <div>
+                    <b>2 · Next cold starts</b>It warms up and joins once it
+                    passes its probes.
+                  </div>
+                  <ArrowRight />
+                  <div>
+                    <b>3 · Old one cools</b>It drains for up to the shutdown
+                    grace period, stops and goes to the end of the cold list.
                   </div>
                 </div>
               </template>
+              <div class="hint">
+                <Info />If no cold exit is left, a failed exit stays warm and
+                recovers in place. Set 0 to keep every exit warm.
+              </div>
+            </section>
+            <section class="panel padded" v-if="pi >= 0">
+              <h2>Health checks</h2>
+              <p>
+                Probe each exit in this pool through its tunnel. Leave targets
+                empty to use the gateway's probes.
+              </p>
+              <Chips
+                v-model="cur.probes"
+                :max="8"
+                label="Health check targets"
+                placeholder="https:// URL or host:port"
+              />
+              <div class="hint">
+                <Info /><span
+                  >An <code>https://</code> URL passes on a response.
+                  <code>host:port</code> passes when the exit opens a connection
+                  to it, for networks that can't reach the gateway's
+                  probes.</span
+                >
+              </div>
+              <div class="inputs">
+                <label v-for="k in own.slice(2)"
+                  >{{ fields[k]
+                  }}<span
+                    ><input
+                      type="number"
+                      :min="optional.includes(k) ? 0 : 1"
+                      v-model.number="cur[k]"
+                    />{{ units[k] || "" }}</span
+                  ></label
+                >
+              </div>
+            </section>
+            <section class="panel padded order-panel">
+              <div class="flex">
+                <h2>{{ pi >= 0 ? "Exits in this pool" : "Exit order" }}</h2>
+                <span class="right sub" v-if="large"
+                  >{{ cur.order.length }} exits · {{ tiers.Warm }} warm</span
+                >
+              </div>
+              <p>
+                {{
+                  cur.warm
+                    ? "Warm exits take traffic. Cold exits start in this order when a warm exit fails."
+                    : cur.policy === 2
+                      ? "The first ready exit becomes active. On failure the next one takes over."
+                      : "Toggle exits to change the pool. Order sets which exits start warm."
+                }}
+              </p>
+              <div class="tools" v-if="large">
+                <span class="search"
+                  ><Search /><input
+                    v-model="query"
+                    aria-label="Filter exits"
+                    placeholder="Filter by ID, city or country"
+                /></span>
+                <div class="seg">
+                  <button
+                    class="plain"
+                    v-for="(n, t) in tiers"
+                    :aria-pressed="tier === t"
+                    @click="tier = t"
+                  >
+                    {{ t }} {{ n }}
+                  </button>
+                </div>
+              </div>
+              <div :class="{ scroller: large }">
+                <template v-for="{ i, j, e } in rowsInOrder" :key="e.id">
+                  <div class="cut" v-if="j === standby">
+                    <span
+                      >Cold standby · started in this order when a warm exit
+                      fails</span
+                    >
+                  </div>
+                  <div class="order" :class="{ editing: position?.j === j }">
+                    <span class="posedit" v-if="position?.j === j"
+                      ><input
+                        v-model="position.value"
+                        :aria-label="'Position for ' + e.id"
+                        @keydown.enter="placeAt"
+                        @keydown.esc="position = null"
+                        @blur="position = null"
+                        v-focus
+                      /><span class="pop"
+                        >Move to 1–{{ cur.order.length }} <kbd>↵</kbd></span
+                      ></span
+                    >
+                    <button
+                      v-else-if="large"
+                      class="plain pos"
+                      :aria-label="'Position of ' + e.id"
+                      @click="editPosition(j)"
+                    >
+                      {{ j + 1 }}
+                    </button>
+                    <code v-else>{{ j + 1 }}</code><b
+                      :class="'flag ' + e.cc"
+                      :data-cc="e.cc"
+                    /><span class="who"
+                      ><code>{{ e.id }}</code
+                      ><small v-if="large">{{ e.city }}</small></span
+                    ><span
+                      class="badge Active"
+                      v-if="snapshot.active.includes(e.id)"
+                      ><i />Active</span
+                    ><span v-else class="badge" :class="state(e)"
+                      ><Snowflake v-if="state(e) === 'Cold'" /><i v-else />{{
+                        state(e)
+                      }}</span
+                    >
+                    <span class="acts right">
+                      <button
+                        v-if="large"
+                        :disabled="!j"
+                        class="plain"
+                        :aria-label="'Move ' + e.id + ' to top'"
+                        @click="move(j, 0)"
+                      >
+                        <ArrowUpToLine />
+                      </button>
+                      <button
+                        :disabled="!j"
+                        class="plain"
+                        :aria-label="'Move ' + e.id + ' up'"
+                        @click="move(j, j - 1)"
+                      >
+                        <ArrowUp />
+                      </button>
+                      <button
+                        :disabled="j === cur.order.length - 1"
+                        class="plain"
+                        :aria-label="'Move ' + e.id + ' down'"
+                        @click="move(j, j + 1)"
+                      >
+                        <ArrowDown />
+                      </button>
+                      <button
+                        v-if="large"
+                        :disabled="j === cur.order.length - 1"
+                        class="plain"
+                        :aria-label="'Move ' + e.id + ' to bottom'"
+                        @click="move(j, cur.order.length - 1)"
+                      >
+                        <ArrowDownToLine />
+                      </button>
+                    </span>
+                    <select
+                      v-if="draft.pools.length > 1"
+                      class="move-pool"
+                      :aria-label="'Move ' + e.id + ' to another pool'"
+                      :value="pi"
+                      @change="moveExit(i, Number($event.target.value))"
+                    >
+                      <option v-for="(p, k) in draft.pools" :value="k">
+                        {{ k === pi ? "In " + p.name : "Move to " + p.name }}
+                      </option>
+                    </select>
+                    <button
+                      class="plain toggle"
+                      role="switch"
+                      :aria-label="'Enable ' + e.id"
+                      :aria-checked="draft.enabled[i]"
+                      @click="draft.enabled[i] = !draft.enabled[i]"
+                    >
+                      <i />
+                    </button>
+                  </div>
+                </template>
+                <p v-if="!rowsInOrder.length" class="none">
+                  {{
+                    cur.order.length
+                      ? "No exits match."
+                      : "No exits in this pool yet."
+                  }}
+                </p>
+              </div>
+              <label class="move-here" v-if="pi >= 0 && outsiders.length"
+                >Move an exit here<select
+                  :value="-1"
+                  @change="
+                    moveExit(Number($event.target.value), pi);
+                    $event.target.value = -1;
+                  "
+                >
+                  <option :value="-1" disabled>Choose an exit</option>
+                  <option v-for="i in outsiders" :value="i">
+                    {{ exits[i].id }} · from {{ poolOf(draft, i).name }}
+                  </option>
+                </select></label
+              >
+              <div class="hint">
+                <Lock v-if="pi < 0" /><Info v-else />{{
+                  pi < 0
+                    ? "Worker addresses and WireGuard keys are managed on the host."
+                    : "An exit belongs to one pool. Moving it here takes it out of its current pool."
+                }}
+              </div>
+            </section>
+          </div>
+        </div>
+        <template v-if="section === 'Rules'">
+          <form
+            v-if="ruleEdit"
+            class="panel padded rule-editor"
+            autocomplete="off"
+            @submit.prevent="doneRule"
+          >
+            <div class="flex">
+              <h2>
+                {{
+                  ruleEdit.at < 0
+                    ? "New rule"
+                    : "Edit rule " + (ruleEdit.at + 1)
+                }}
+              </h2>
+              <button
+                type="button"
+                class="plain right"
+                aria-label="Close"
+                @click="ruleEdit = null"
+              >
+                <X />
+              </button>
             </div>
-            <div class="hint" v-if="large">
-              <Info />Lists with more than {{ LARGE }} exits have a filter, move
-              to top and bottom, and a position you can type.
-            </div>
-          </section>
-          <section class="panel padded" v-else>
-            <h2>Warm pool</h2>
             <p>
-              Load many exits but keep only some tunnels running. Cold exits use
-              no worker and send no probes.
+              A connection matches when its destination matches any pattern, and
+              its port and client match if set. Empty fields match anything.
             </p>
+            <h3><span class="st">1</span>Match destinations</h3>
+            <Chips
+              v-model="ruleEdit.rule.hosts"
+              label="Destinations"
+              placeholder="Add a name, *.suffix, IP or CIDR"
+            />
+            <div class="hint">
+              <Info /><span
+                ><code>example.com</code> matches that name only.
+                <code>*.example.com</code> matches its subdomains.
+                <code>203.0.113.0/24</code> matches IP destinations.</span
+              >
+            </div>
             <div class="inputs">
               <label
-                >Max warm exits<span
-                  ><input
-                    type="number"
-                    min="0"
-                    v-model.number="draft.warm"
-                  /><span class="unit">of {{ exits.length }}</span></span
-                ></label
-              >
+                >Ports <small>Optional</small
+                ><Chips
+                  v-model="ruleEdit.rule.ports"
+                  :max="16"
+                  label="Ports"
+                  placeholder="Any port, or 443 or 9100-9199"
+              /></label>
               <label
-                >Exits loaded<span
-                  ><input :value="exits.length" disabled /><span class="unit"
-                    >profiles</span
-                  ></span
-                ></label
-              >
+                >Clients <small>Optional</small
+                ><Chips
+                  v-model="ruleEdit.rule.clients"
+                  :max="16"
+                  label="Clients"
+                  placeholder="Any client, or 10.0.0.0/8"
+              /></label>
             </div>
-            <div class="meter">
-              <span class="wtier"><Flame />{{ pool.length }} warm</span>
-              <div class="bar">
-                <i
-                  v-for="e in exits"
-                  :class="
-                    e.state === 'Cold'
-                      ? ''
-                      : ['Ready', 'Draining'].includes(e.state)
-                        ? 'w'
-                        : 'd'
+            <h3><span class="st">2</span>Send to</h3>
+            <div class="targets">
+              <template v-for="[k, icon, name, desc] in targets">
+                <button
+                  type="button"
+                  v-if="
+                    (k !== 'pool' || draft.pools.length) &&
+                    (k !== 'exit' || exits.length)
                   "
-                />
-              </div>
-              <span class="wtier"><Snowflake />{{ cold.length }} cold</span>
+                  :aria-pressed="kind(ruleEdit.rule.to) === k"
+                  @click="sendTo(k)"
+                >
+                  <b><component :is="icon" />{{ name }}</b
+                  ><small>{{ desc }}</small>
+                </button>
+              </template>
             </div>
-            <div class="opt sub-opt">
+            <template v-if="kind(ruleEdit.rule.to) === 'pool'">
+              <div class="picklist">
+                <button
+                  type="button"
+                  v-for="p in draft.pools"
+                  :aria-pressed="ruleEdit.rule.to.pool === p.name"
+                  @click="ruleEdit.rule.to = { pool: p.name }"
+                >
+                  <Layers />{{ p.name }}
+                  <small
+                    >{{ p.order.length }}
+                    {{ p.order.length === 1 ? "exit" : "exits" }}</small
+                  >
+                </button>
+              </div>
+              <label class="lbl"
+                >Countries <small>Optional</small
+                ><Chips
+                  v-model="ruleEdit.rule.countries"
+                  lower
+                  label="Countries"
+                  placeholder="Any country, or two-letter codes such as nl or de"
+              /></label>
+            </template>
+            <div class="picklist" v-if="kind(ruleEdit.rule.to) === 'exit'">
               <button
+                type="button"
+                v-for="e in exits"
+                :aria-pressed="ruleEdit.rule.to.exit === e.id"
+                @click="ruleEdit.rule.to = { exit: e.id }"
+              >
+                <b :class="'flag ' + e.cc" :data-cc="e.cc" /><code>{{
+                  e.id
+                }}</code
+                ><small>{{ e.city }}</small>
+              </button>
+            </div>
+            <template v-if="['pool', 'exit'].includes(kind(ruleEdit.rule.to))">
+              <h3>
+                <span class="st">3</span>When
+                {{ routeName(ruleEdit.rule.to) }} is unavailable
+              </h3>
+              <div class="radios">
+                <label :class="{ on: !ruleEdit.rule.fallback }"
+                  ><input
+                    type="radio"
+                    :value="false"
+                    v-model="ruleEdit.rule.fallback"
+                  /><span
+                    ><b>Refuse the connection</b
+                    ><small
+                      >Nothing leaves through another exit. Safest for
+                      privacy.</small
+                    ></span
+                  ></label
+                >
+                <label :class="{ on: ruleEdit.rule.fallback }"
+                  ><input
+                    type="radio"
+                    :value="true"
+                    v-model="ruleEdit.rule.fallback"
+                  /><span
+                    ><b>Use the default route</b
+                    ><small
+                      >Fall through while {{ routeName(ruleEdit.rule.to) }} has
+                      no ready exit.</small
+                    ></span
+                  ></label
+                >
+              </div>
+            </template>
+            <div class="edfoot">
+              <label
+                >Name<input
+                  v-model="ruleEdit.rule.name"
+                  required
+                  maxlength="64"
+                  placeholder="Onion services"
+              /></label>
+              <label
+                >Position<select v-model.number="ruleEdit.position">
+                  <option
+                    v-for="n in draft.rules.length + (ruleEdit.at < 0 ? 1 : 0)"
+                    :value="n - 1"
+                  >
+                    {{ n }}
+                  </option>
+                </select></label
+              >
+              <button
+                type="button"
                 class="plain toggle"
                 role="switch"
-                aria-label="Replace degraded exits"
-                :aria-checked="draft.degraded"
-                @click="draft.degraded = !draft.degraded"
+                aria-label="Rule on"
+                :aria-checked="!ruleEdit.rule.off"
+                @click="ruleEdit.rule.off = !ruleEdit.rule.off"
               >
                 <i />
               </button>
-              <div>
-                <b>Replace degraded exits</b
-                ><small
-                  >Start a cold exit when a warm exit degrades, not only when it
-                  goes down. Degraded means a failed probe that hasn’t yet
-                  removed the exit, or probes slower than the limit under
-                  Health. Failover uses the same setting.</small
-                >
-              </div>
-            </div>
-            <h3>When a warm exit fails</h3>
-            <div class="flow">
-              <div>
-                <b>1 · Fails</b>It stops getting new connections. Open ones
-                stay.
-              </div>
-              <ArrowRight />
-              <div>
-                <b>2 · Next cold starts</b>It warms up and joins once it passes
-                its probes.
-              </div>
-              <ArrowRight />
-              <div>
-                <b>3 · Old one cools</b>It drains for up to the shutdown grace
-                period, stops and goes to the end of the cold list.
-              </div>
-            </div>
-            <div class="hint">
-              <Info />If no cold exit is left, a failed exit stays warm and
-              recovers in place. Set 0 to keep every exit warm.
-            </div>
-          </section>
-          <section class="panel padded order-panel">
-            <div class="flex">
-              <h2>Exit order</h2>
-              <span class="right sub" v-if="large"
-                >{{ exits.length }} exits · {{ pool.length }} warm</span
+              <span>{{ ruleEdit.rule.off ? "Off" : "On" }}</span>
+              <button
+                v-if="ruleEdit.at >= 0"
+                type="button"
+                class="plain remove-exit right"
+                @click="deleteRule"
               >
+                <Trash2 />Delete rule
+              </button>
+              <button
+                type="button"
+                :class="{ right: ruleEdit.at < 0 }"
+                @click="ruleEdit = null"
+              >
+                Cancel
+              </button>
+              <button class="primary">Done</button>
             </div>
-            <p>
-              {{
-                draft.warm
-                  ? "Warm exits take traffic. Cold exits start in this order when a warm exit fails."
-                  : draft.policy === 2
-                    ? "The first ready exit becomes active. On failure the next one takes over."
-                    : "Toggle exits to change the pool. Order sets which exits start warm."
-              }}
-            </p>
-            <div class="tools" v-if="large">
-              <span class="search"
-                ><Search /><input
-                  v-model="query"
-                  aria-label="Filter exits"
-                  placeholder="Filter by ID, city or country"
-              /></span>
-              <div class="seg">
-                <button
-                  class="plain"
-                  v-for="(n, t) in tiers"
-                  :aria-pressed="tier === t"
-                  @click="tier = t"
-                >
-                  {{ t }} {{ n }}
-                </button>
-              </div>
-            </div>
-            <div :class="{ scroller: large }">
-              <template v-for="{ i, j, e } in rowsInOrder" :key="e.id">
-                <div class="cut" v-if="j === standby">
-                  <span
-                    >Cold standby · started in this order when a warm exit
-                    fails</span
-                  >
+          </form>
+          <div class="rules-split" v-else>
+            <div>
+              <section class="panel rules">
+                <div class="heading">
+                  <h2>Rules</h2>
+                  <span class="sub"
+                    >First match wins · {{ draft.rules.length }}
+                    {{ draft.rules.length === 1 ? "rule" : "rules" }}</span
+                  ><button class="plain link right" @click="editRule(-1)">
+                    <Plus />Add rule
+                  </button>
                 </div>
-                <div class="order" :class="{ editing: position?.j === j }">
-                  <span class="posedit" v-if="position?.j === j"
-                    ><input
-                      v-model="position.value"
-                      :aria-label="'Position for ' + e.id"
-                      @keydown.enter="placeAt"
-                      @keydown.esc="position = null"
-                      @blur="position = null"
-                      v-focus
-                    /><span class="pop"
-                      >Move to 1–{{ draft.order.length }} <kbd>↵</kbd></span
+                <div class="rule head">
+                  <span>#</span><span>Match</span><span /><span>Send to</span
+                  ><span>When unavailable</span><span class="hits">Hits</span
+                  ><span />
+                </div>
+                <div
+                  class="rule"
+                  v-for="(r, i) in draft.rules"
+                  :class="{ off: r.off }"
+                >
+                  <span class="n">{{ i + 1 }}</span>
+                  <span class="m"
+                    ><b>{{ r.name }}<small v-if="r.off"> · Off</small></b
+                    ><span class="pats"
+                      ><code v-for="h in r.hosts">{{ h }}</code
+                      ><template v-if="r.ports.length"
+                        ><span class="k">port</span
+                        ><code v-for="h in r.ports">{{ h }}</code></template
+                      ><template v-if="r.clients.length"
+                        ><span class="k">client</span
+                        ><code v-for="h in r.clients">{{ h }}</code></template
+                      ><span
+                        class="k"
+                        v-if="
+                          !r.hosts.length &&
+                          !r.ports.length &&
+                          !r.clients.length
+                        "
+                        >Any destination</span
+                      ></span
                     ></span
                   >
-                  <button
-                    v-else-if="large"
-                    class="plain pos"
-                    :aria-label="'Position of ' + e.id"
-                    @click="editPosition(j)"
+                  <ArrowRight class="arrowto" />
+                  <span class="to"
+                    ><span class="pchip" :class="kind(r.to)"
+                      ><component :is="icons[kind(r.to)]" />{{
+                        routeName(r.to)
+                      }}</span
+                    ><small v-if="r.countries.length">{{
+                      r.countries.join(", ").toUpperCase()
+                    }}</small></span
                   >
-                    {{ j + 1 }}
-                  </button>
-                  <code v-else>{{ j + 1 }}</code><b
-                    :class="'flag ' + e.cc"
-                    :data-cc="e.cc"
-                  /><span class="who"
-                    ><code>{{ e.id }}</code
-                    ><small v-if="large">{{ e.city }}</small></span
-                  ><span
-                    class="badge Active"
-                    v-if="live.policy === 2 && snapshot.active === e.id"
-                    ><i />Active</span
-                  ><span v-else class="badge" :class="state(e)"
-                    ><Snowflake v-if="state(e) === 'Cold'" /><i v-else />{{
-                      state(e)
-                    }}</span
-                  >
-                  <span class="acts right">
+                  <span class="fb">{{
+                    ["pool", "exit"].includes(kind(r.to))
+                      ? r.fallback
+                        ? "If down: default route"
+                        : "If down: refuse"
+                      : "—"
+                  }}</span>
+                  <span class="hits">{{ hits(r) }}</span>
+                  <span class="acts">
                     <button
-                      v-if="large"
-                      :disabled="!j"
                       class="plain"
-                      :aria-label="'Move ' + e.id + ' to top'"
-                      @click="move(j, 0)"
+                      :disabled="!i"
+                      :aria-label="'Move ' + r.name + ' up'"
+                      @click="moveRule(i, i - 1)"
                     >
-                      <ArrowUpToLine />
-                    </button>
-                    <button
-                      :disabled="!j"
+                      <ArrowUp /></button
+                    ><button
                       class="plain"
-                      :aria-label="'Move ' + e.id + ' up'"
-                      @click="move(j, j - 1)"
+                      :disabled="i === draft.rules.length - 1"
+                      :aria-label="'Move ' + r.name + ' down'"
+                      @click="moveRule(i, i + 1)"
                     >
-                      <ArrowUp />
-                    </button>
-                    <button
-                      :disabled="j === draft.order.length - 1"
+                      <ArrowDown /></button
+                    ><button
                       class="plain"
-                      :aria-label="'Move ' + e.id + ' down'"
-                      @click="move(j, j + 1)"
+                      :aria-label="'Edit ' + r.name"
+                      @click="editRule(i)"
                     >
-                      <ArrowDown />
-                    </button>
-                    <button
-                      v-if="large"
-                      :disabled="j === draft.order.length - 1"
-                      class="plain"
-                      :aria-label="'Move ' + e.id + ' to bottom'"
-                      @click="move(j, draft.order.length - 1)"
-                    >
-                      <ArrowDownToLine />
+                      <Pencil />
                     </button>
                   </span>
-                  <button
-                    class="plain toggle"
-                    role="switch"
-                    :aria-label="'Enable ' + e.id"
-                    :aria-checked="draft.enabled[i]"
-                    @click="draft.enabled[i] = !draft.enabled[i]"
-                  >
-                    <i />
-                  </button>
                 </div>
-              </template>
-              <p v-if="!rowsInOrder.length" class="none">No exits match.</p>
+                <div class="rule def">
+                  <span class="n"><CornerDownRight /></span>
+                  <span class="m"
+                    ><b>Everything else</b><small>Default route</small></span
+                  >
+                  <ArrowRight class="arrowto" />
+                  <span class="to">
+                    <select
+                      v-if="draft.pools.length"
+                      aria-label="Default route"
+                      :value="
+                        draft.pools.findIndex(
+                          (p) => p.name === draft.route.pool,
+                        )
+                      "
+                      @change="
+                        draft.route =
+                          $event.target.value < 0
+                            ? 'block'
+                            : { pool: draft.pools[$event.target.value].name }
+                      "
+                    >
+                      <option v-for="(p, k) in draft.pools" :value="k">
+                        {{ p.name }}
+                      </option>
+                      <option :value="-1">Block</option>
+                    </select>
+                    <template v-else
+                      ><span class="pchip pool"><Layers />All exits</span
+                      ><small>{{ strategy(draft) }}</small></template
+                    >
+                  </span>
+                  <span class="fb">{{
+                    draft.pools.length && draft.route !== "block"
+                      ? "If down: refuse"
+                      : "—"
+                  }}</span>
+                  <span class="hits">{{
+                    decimal(snapshot.hits.at(-1) ?? 0)
+                  }}</span>
+                  <span />
+                </div>
+              </section>
+              <div class="callout" v-if="!draft.pools.length">
+                <Layers />
+                <div>
+                  <b>Group exits into pools</b
+                  ><small
+                    >With no pools, rules send traffic to single exits and
+                    everything else rotates across all exits. Pools let a rule
+                    rotate inside a group, such as Tor, I2P or one provider,
+                    each with its own strategy.</small
+                  >
+                </div>
+                <button @click="newPool"><Plus /> Create a pool</button>
+              </div>
             </div>
-            <div class="hint">
-              <Lock />Worker addresses and WireGuard keys are managed on the
-              host.
-            </div>
-          </section>
+            <form class="panel padded tester" @submit.prevent="testRoute">
+              <h2>Test a destination</h2>
+              <p>
+                See which rule of this draft a new connection would match.
+                Nothing is sent.
+              </p>
+              <label
+                >Destination<input
+                  v-model="tester.host"
+                  required
+                  spellcheck="false"
+                  placeholder="example.onion or 203.0.113.5"
+              /></label>
+              <div class="inputs">
+                <label
+                  >Port<input
+                    type="number"
+                    min="1"
+                    max="65535"
+                    required
+                    v-model.number="tester.port"
+                /></label>
+                <label
+                  >Client IP <small>Optional</small
+                  ><input v-model="tester.client" placeholder="Any"
+                /></label>
+              </div>
+              <button class="primary">Test</button>
+              <div class="verdict" v-if="tester.result">
+                <span v-if="tester.result.error" class="no"
+                  ><AlertTriangle />{{ tester.result.error }}</span
+                >
+                <template v-else-if="tester.result.rule === null">
+                  <b><CornerDownRight />No rule matches · default route</b>
+                  <span
+                    class="pchip"
+                    :class="draft.pools.length ? kind(draft.route) : 'pool'"
+                    ><Ban v-if="draft.route === 'block'" /><Layers v-else />{{
+                      draft.pools.length ? routeName(draft.route) : "All exits"
+                    }}</span
+                  >
+                </template>
+                <template v-else>
+                  <b
+                    ><CheckCircle2 />Rule {{ tester.result.rule + 1 }} ·
+                    {{ draft.rules[tester.result.rule]?.name }}</b
+                  >
+                  <span
+                    class="pchip"
+                    v-if="draft.rules[tester.result.rule]"
+                    :class="kind(draft.rules[tester.result.rule].to)"
+                    ><component
+                      :is="icons[kind(draft.rules[tester.result.rule].to)]"
+                    />{{ routeName(draft.rules[tester.result.rule].to) }}</span
+                  >
+                </template>
+              </div>
+              <div class="hint">
+                <Info />Name rules only see names the client sends. A client
+                that resolves names itself sends IP addresses, which only IP and
+                CIDR patterns match.
+              </div>
+            </form>
+          </div>
+        </template>
+        <div
+          class="hint"
+          v-if="section === 'Health & limits' && draft.pools.length"
+        >
+          <Info />Each pool has its own tunnel health checks under Pools.
         </div>
         <div class="config" v-if="section === 'Health & limits'">
           <section
             class="panel padded"
-            v-for="(set, i) in [
+            v-for="set in [
               ['interval', 'timeout', 'passes', 'failures', 'slow'],
               ['total', 'limit', 'budget', 'idle'],
-            ]"
+            ].slice(draft.pools.length ? 1 : 0)"
           >
-            <h2>{{ i ? "Connection limits" : "Tunnel health" }}</h2>
+            <h2>
+              {{ set.length === 4 ? "Connection limits" : "Tunnel health" }}
+            </h2>
             <p>
               {{
-                i
+                set.length === 4
                   ? "Bound the work accepted by the gateway."
                   : "Check each route through its WireGuard tunnel."
               }}
@@ -2160,7 +3120,7 @@ async function copy() {
             </div>
             <div class="hint">
               <Info />{{
-                i
+                set.length === 4
                   ? "When an exit reaches capacity, new connections use a ready spare."
                   : "Consecutive failed checks remove a ready exit. A stopped worker is removed at once. A failed check below the limit, or a probe slower than the degraded limit (0 is off), marks an exit degraded."
               }}
