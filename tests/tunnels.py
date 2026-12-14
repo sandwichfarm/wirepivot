@@ -463,6 +463,7 @@ wg_config="{client}"
     request("change", {"action": "resume", "id": "b"})
     request("change", {"action": "drain", "id": "a"})
     assert once() == b"b"
+    assert request()["active"] == "b"
     s.sendall(b"still open\n")
     assert f.readline() == b"astill open\n"
     s.close()

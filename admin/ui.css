@@ -1723,3 +1723,7 @@ button.pos:hover:enabled {
     padding: 3px;
   }
 }
+.badge.Active {
+  background: var(--pale);
+  color: var(--blue);
+}

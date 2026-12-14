@@ -208,7 +208,8 @@ async fn status(State(app): State<App>) -> Json<Value> {
         "endpoint":effective, "listen":listen, "loopback":listen.ip().to_canonical().is_loopback(),
         "local_ips":ips, "automatic_endpoint":automatic, "client_endpoint":custom,
         "policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,
-        "uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now()
+        "uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now(),
+        "active":p.current.map(|i| &p.workers[i].id)
     }))
 }
 #[derive(Deserialize)]

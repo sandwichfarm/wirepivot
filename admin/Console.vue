@@ -1625,7 +1625,11 @@ async function copy() {
                   /><span class="who"
                     ><code>{{ e.id }}</code
                     ><small v-if="large">{{ e.city }}</small></span
-                  ><span class="badge" :class="state(e)"
+                  ><span
+                    class="badge Active"
+                    v-if="live.policy === 2 && snapshot.active === e.id"
+                    ><i />Active</span
+                  ><span v-else class="badge" :class="state(e)"
                     ><Snowflake v-if="state(e) === 'Cold'" /><i v-else />{{
                       state(e)
                     }}</span
