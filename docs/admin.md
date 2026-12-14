@@ -60,11 +60,14 @@ One device key may be reused across a provider's servers, as Mullvad does. Two e
 Choose a WireGuard key, then **Add**:
 
 - **Reuse the key of an existing Mullvad exit.** The new exits share that exit's private key and tunnel address. No account number is needed, and no device is added. Any exit whose profile uses Mullvad's DNS, `10.64.0.1`, counts, including imported ones.
+- **Use a key you already have.** Paste the private key and tunnel address of a device that is already on your account, or **Load config** to read both from a WireGuard config downloaded from mullvad.net. No account number is needed, and no device is added, so this works when the account has no free device slot. The gateway accepts only a valid WireGuard key and an address list with at least one IPv4 network. It cannot check that the key belongs to your account: if it does not, the new exits stay down.
 - **Register a new device.** Enter your account number and optionally **Check** it, which shows when the account expires and how many devices it has. On **Add**, the gateway creates a key pair, registers the public key as a new device, and writes one profile per relay. If the exits are refused, the device is removed again.
 
 Each relay becomes an exit named after its hostname, labelled with its country and city, with a free loopback SOCKS port. All are added in one revision, or none are. A new device can take a minute to reach every relay, so its exits may show as down at first.
 
-**The account number is kept in memory only.** It lives in the dialog while it is open, and closing the dialog, leaving the page or signing out forgets it. The console never writes it to browser storage, the URL or a form. The gateway forwards it to `api.mullvad.net` for the one request that needs it, and never saves or logs it. The device's private key is created on the gateway. It is saved in each exit's profile in the state file, like any imported profile, and is never sent to the browser.
+**The account number is kept in memory only.** It lives in the dialog while it is open, and closing the dialog, leaving the page or signing out forgets it. The console never writes it to browser storage, the URL or a form. The gateway forwards it to `api.mullvad.net` for the one request that needs it, and never saves or logs it. The device's private key is created on the gateway. It is saved in each exit's profile in the state file, like any imported profile, and is never sent to the browser. A key you paste travels from the browser to the gateway once, is saved the same way, and is never sent back.
+
+If **Check** shows every device slot in use, the message links to the option that needs no slot: the key of an existing Mullvad exit if there is one, otherwise a key you already have.
 
 ### Change the country or city
 

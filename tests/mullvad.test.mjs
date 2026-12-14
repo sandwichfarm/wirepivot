@@ -12,6 +12,8 @@ import {
   picks,
   devices,
   paidUntil,
+  ownKey,
+  readKey,
 } from "../admin/mullvad.js";
 import { relays } from "./relays.mjs";
 
@@ -139,4 +141,28 @@ test("account expiry reads as a date and days left", () => {
   assert.equal(paidUntil("2026-12-01T00:00:00Z", now), "Expired 1 Dec 2026");
   assert.equal(paidUntil(""), "");
   assert.match(paidUntil("2999-01-01T00:00:00Z"), /^Paid until/);
+});
+
+test("a key the account already has needs its tunnel address", () => {
+  const key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+  const both = "10.64.0.9/32,fc00:bbbb:bbbb:bb01::9/128";
+  assert.ok(ownKey(key, both));
+  assert.ok(ownKey(" " + key, " 10.64.0.9/32 "));
+  assert.ok(!ownKey(key, "fc00:bbbb:bbbb:bb01::9/128"));
+  assert.ok(!ownKey(key, "10.64.0.9"));
+  assert.ok(!ownKey(key, both + ","));
+  assert.ok(!ownKey(key.slice(1), both));
+  assert.ok(!ownKey("", both));
+  const file = [
+    "# Mullvad se-sto-wg-001",
+    "[Interface]",
+    "PrivateKey = " + key + " # mine",
+    "Address = " + both,
+    "DNS = 10.64.0.1",
+    "[Peer]",
+    "PrivateKey = second",
+    "Endpoint = 192.0.2.1:51820",
+  ].join("\r\n");
+  assert.deepEqual(readKey(file), { key, address: both });
+  assert.deepEqual(readKey("nothing here"), { key: "", address: "" });
 });

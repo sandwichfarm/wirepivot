@@ -865,6 +865,20 @@ wg_config="{client}"
     assert "PrivateKey" not in json.dumps(request()) and ACCOUNT not in json.dumps(request())
     for name in ("se-sto-wg-001", "de-fra-wg-005", "nl-ams-wg-002"):
         edit("remove", id=name)
+    # A key the account already has: no account, no new device, no call to Mullvad.
+    own = base64.b64encode(bytes(range(32))).decode()
+    mv_import(400, key=own, address="10.64.0.9/32\nDNS = 1.1.1.1")
+    mv_import(400, key="short", address="10.64.0.9/32")
+    mv_import(400, key=own)
+    mv_import(400, key=own, address="10.64.0.9/32", account=ACCOUNT)
+    posts = len(mullvad.seen)
+    assert mv_import(key=own, address="10.64.0.9/32, fc00:bbbb:bbbb:bb01::9/128") == {"ok": True, "device": None}
+    assert len(mullvad.seen) == posts
+    assert own in state.read_text() and "PrivateKey" not in json.dumps(request())
+    added = {e["worker"]["id"]: e for e in request()["exits"]}
+    assert added[picks[1]["id"]]["mullvad_device"] == picks[0]["id"]
+    for pick in picks[:2]:
+        edit("remove", id=pick["id"])
     # Mullvad's errors map to fixed statuses and its text is never forwarded.
     bad = lambda status, body=None, head="": reply(status, body, head)
     full = bad(400, {"code": "MAX_DEVICES_REACHED", "detail": "secret detail"})
