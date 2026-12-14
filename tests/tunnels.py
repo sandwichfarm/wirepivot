@@ -628,6 +628,25 @@ wg_config="{client}"
     assert once() == b"a"
     assert request()["policy"]["order"] == ["external", "tunnel"]
     edit("edit", 422, exit=dict(managed, managed=False))
+    # Imports add several profiles in one revision, or none of them.
+    _, other_peer = keypair()
+    reused = managed["secret"].replace(
+        managed["secret"].split("PublicKey = ")[1].split("\n")[0], other_peer)
+    batch = [dict(managed, id="mullvad-a", socks="", secret=reused),
+             dict(managed, id="mullvad-b", socks="",
+                  secret=(tmp / "b.conf").read_text())]
+    revision = request()["policy"]["revision"]
+    edit("import", 422, exits=[])
+    edit("import", 422, exits=batch + [dict(managed, id="same-peer", socks="")])
+    edit("import", 422, exits=[dict(batch[0], id="tunnel")])
+    assert request()["policy"]["revision"] == revision
+    edit("import", exits=batch)
+    assigned = [e["web_socks"] for e in request()["exits"][2:]]
+    assert request()["policy"]["revision"] == revision + 1
+    assert len(set(assigned)) == 2 and all(a.startswith("127.0.0.1:") for a in assigned)
+    assert managed["socks"] not in assigned
+    for name in ("mullvad-a", "mullvad-b"):
+        edit("remove", id=name)
     stop(service)
     startup = bootstrap + f'[[exits]]\nid="fixed"\nsocks="{HOST}:{port()}"\n'
     cfg.write_text(startup)
