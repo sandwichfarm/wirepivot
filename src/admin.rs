@@ -244,6 +244,41 @@ async fn change(State(app): State<App>, Json(data): Json<Change>) -> Api {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RouteTest {
+    policy: Policy,
+    host: String,
+    port: u16,
+    client: Option<std::net::IpAddr>,
+}
+// Which rule of a draft policy a destination would match. Nothing is sent.
+async fn route(State(app): State<App>, Json(t): Json<RouteTest>) -> Api {
+    let ids = app
+        .current
+        .borrow()
+        .service
+        .pool
+        .lock()
+        .unwrap()
+        .policy
+        .order
+        .clone();
+    t.policy
+        .validate(&ids)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let target = crate::protocol::Target {
+        host: t.host,
+        port: t.port,
+    };
+    let rule = t.policy.rules.iter().position(|r| {
+        !r.off
+            && crate::rules::Matcher::new(r)
+                .unwrap()
+                .matches(&target, t.client)
+    });
+    Ok(Json(json!({ "rule": rule })))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EndpointChange {
     previous: String,
     value: String,
@@ -328,6 +363,7 @@ pub fn routes(app: App) -> Router {
             ),
         )
         .route("/api/change", post(change))
+        .route("/api/route", post(route))
         .route(
             "/api/policy",
             post(|State(app): State<App>, Json(p): Json<Policy>| async move {

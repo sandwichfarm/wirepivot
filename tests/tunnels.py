@@ -410,6 +410,15 @@ wg_config="{client}"
     request("change", {"action": "probe", "id": "a"})
     request("change", {"action": "probe"})
     request("policy", dict(request()["policy"], disabled=["a", "b"]), 422)
+    # The rule tester checks a draft policy without sending anything.
+    draft = dict(
+        request()["policy"],
+        rules=[dict(name="Onions", hosts=["*.onion"], to="block")],
+    )
+    probe_route = dict(policy=draft, host="x.onion", port=80, client=None)
+    assert request("route", probe_route)["rule"] == 0
+    assert request("route", dict(probe_route, host="example.org"))["rule"] is None
+    request("route", dict(probe_route, policy=dict(draft, default_route="block")), 422)
     print("both tunnels ready", flush=True)
     request(token="invalid", code=401)
     if os.environ.get("TEST_BROWSER"):
@@ -463,7 +472,7 @@ wg_config="{client}"
     request("change", {"action": "resume", "id": "b"})
     request("change", {"action": "drain", "id": "a"})
     assert once() == b"b"
-    assert request()["active"] == "b"
+    assert request()["active"] == ["b"]
     s.sendall(b"still open\n")
     assert f.readline() == b"astill open\n"
     s.close()

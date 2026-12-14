@@ -51,3 +51,53 @@ Time values are seconds. **min** and **max** also accept durations such as `"45s
 | idle | 300 | Inactivity sampling interval, 1–86400. Streams can last up to two intervals without traffic |
 
 Size limits for available memory and file descriptors. Each active stream needs two sockets at the gateway and two 16 KiB relay buffers, plus runtime and worker overhead. Additional sockets are used during probes and setup.
+
+## Pools and rules
+
+Optional. See [Rules and pools](./routing.md#rules-and-pools). With pools, every exit must be listed in exactly one pool, and `default_route` names a pool or is `"block"`.
+
+```toml
+default_route = { pool = "Clearnet" }
+
+[[pools]]
+name = "Clearnet"
+policy = "round_robin"
+exits = ["ams-01", "fra-02"]
+[pools.rotation]
+warm = 1
+
+[[pools]]
+name = "Tor"
+policy = "random"
+exits = ["tor-a", "tor-b"]
+[pools.rotation]
+schedule = true
+min = "10m"
+max = "45m"
+
+[[rules]]
+name = "Onion services"
+hosts = ["*.onion"]
+to = { pool = "Tor" }
+
+[[rules]]
+name = "No telemetry"
+hosts = ["*.telemetry.example"]
+to = "block"
+```
+
+| Key | Meaning |
+| --- | --- |
+| pools.name | 1–32 characters, unique. Up to 32 pools |
+| pools.policy | round_robin (default), random or failover |
+| pools.rotation | schedule, min, max, warm, interval, timeout, passes, failures and slow, with the same meaning and defaults as under [tuning] |
+| pools.probes | Up to 8 `https://` URLs or `host:port` connect checks. Empty uses `probe_urls` |
+| pools.exits | Member exit IDs in priority order |
+| rules.name | 1–64 characters. Up to 64 rules |
+| rules.hosts / ports / clients | Up to 64 host patterns, 16 ports or ranges and 16 client CIDRs |
+| rules.countries | Lower-case country codes that narrow a pool target |
+| rules.to | `{ pool = "…" }`, `{ exit = "…" }`, `"default"` or `"block"` |
+| rules.fallback | Use the default route when the target has no usable exit. Off (refuse) by default |
+| rules.off | Keep the rule but skip it |
+
+Connection limits (`total`, `limit`, `budget`, `idle`) and `degraded` stay gateway-wide.
