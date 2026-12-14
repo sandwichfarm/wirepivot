@@ -29,6 +29,8 @@ use tokio_rustls::{
 const RETIRING: u8 = 1;
 const CUT: u8 = 2;
 const STOPPED: u8 = 3;
+// Longest a retiring tunnel stands in for a successor that never becomes ready.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Backend {
     pub id: String,
@@ -37,10 +39,15 @@ pub struct Backend {
     pub wake: Notify,
     // Everything that requires a new worker process when it changes.
     pub key: Vec<u8>,
+    // Private key and peer of a managed exit. Two live tunnels with the same
+    // identity steal each other's sessions, so a successor waits for this one.
+    pub identity: Option<String>,
     managed: Option<(PathBuf, NamedTempFile)>,
     secret: Option<NamedTempFile>,
     phase: watch::Sender<u8>,
     sessions: watch::Sender<u64>,
+    // Set while this retiring tunnel stands in for a successor that is not ready.
+    held: watch::Sender<bool>,
     // Cold backends run no worker and send no probes. The pool sets this.
     warm: watch::Sender<bool>,
 }
@@ -72,10 +79,15 @@ impl Backend {
             auth: exit.auth_file.as_deref().map(config::auth).transpose()?,
             wake: Notify::new(),
             key: Self::key(cfg, i)?,
+            identity: exit
+                .wg_config
+                .as_deref()
+                .and_then(|p| config::validate_wg(p).ok()),
             managed: None,
             secret: None,
             phase: watch::Sender::new(0),
             sessions: watch::Sender::new(0),
+            held: watch::Sender::new(false),
             warm: watch::Sender::new(true),
         };
         if let Some(path) = &exit.wg_config {
@@ -136,6 +148,15 @@ impl Backend {
     pub fn retire(&self) {
         self.phase.send_modify(|p| *p = (*p).max(RETIRING))
     }
+    pub fn hold(&self) {
+        self.held.send_replace(true);
+    }
+    pub fn release(&self) {
+        self.held.send_replace(false);
+    }
+    pub fn is_cut(&self) -> bool {
+        *self.phase.borrow() >= CUT
+    }
     pub fn is_stopped(&self) -> bool {
         *self.phase.borrow() == STOPPED
     }
@@ -185,6 +206,9 @@ impl Backend {
             tasks.shutdown().await;
         }
         self.until(RETIRING).await;
+        // Make before break: the drain window starts once the successor is ready.
+        let mut held = self.held.subscribe();
+        let _ = timeout(HANDOVER_LIMIT, held.wait_for(|h| !*h)).await;
         let mut sessions = self.sessions.subscribe();
         let _ = timeout(runtime.drain, sessions.wait_for(|n| *n == 0)).await;
         self.phase.send_replace(CUT);

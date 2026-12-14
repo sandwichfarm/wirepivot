@@ -170,8 +170,10 @@ impl Plan {
     // Swap the exit list in one step. Surviving exits keep their live state,
     // and new workers for a WireGuard identity wait for the old one to stop.
     pub fn activate(self, service: &Gateway) {
+        let handover = self.policy.tuning.handover;
         if let Some(mut workers) = self.workers {
             let mut p = service.pool.lock().unwrap();
+            let before: Vec<_> = p.workers.iter().filter_map(|w| w.standby.clone()).collect();
             for w in &mut workers {
                 if let Some(i) = w.backend.as_ref().and_then(|b| p.find(b)) {
                     let (city, country) =
@@ -181,8 +183,29 @@ impl Plan {
                         country,
                         ..p.workers[i].clone()
                     };
+                } else if let Some(j) = p.workers.iter().position(|o| o.id == w.id && o.managed)
+                    && handover
+                    && p.routable(j)
+                {
+                    // Handover: a replaced tunnel keeps serving new sessions until its
+                    // successor is ready. One with the same identity cannot overlap.
+                    let standby = p.standby(j).or(p.workers[j].backend.as_ref()).cloned();
+                    let identity = |b: Option<&Arc<Backend>>| b.and_then(|b| b.identity.clone());
+                    if identity(standby.as_ref()) != identity(w.backend.as_ref()) {
+                        standby.iter().for_each(|b| b.hold());
+                        w.standby = standby;
+                    }
                 }
             }
+            // A standby no exit still uses, after a removal or a second edit, drains now.
+            before
+                .iter()
+                .filter(|b| {
+                    !workers
+                        .iter()
+                        .any(|w| w.standby.as_ref().is_some_and(|s| Arc::ptr_eq(s, b)))
+                })
+                .for_each(|b| b.release());
             p.reconfigure(workers, self.policy);
         }
         // A WireGuard identity or worker port may belong to any draining worker,
@@ -196,9 +219,15 @@ impl Plan {
         for b in self.start {
             let pool = service.pool.clone();
             let (runtime, failed) = (self.runtime.clone(), service.failed.clone());
+            // With handover, wait only for a draining worker this one would fight
+            // over a WireGuard identity or a SOCKS port. Without it, wait for all.
             let after = retiring
                 .iter()
-                .filter(|o| b.managed() && o.managed())
+                .filter(|o| {
+                    b.managed()
+                        && o.managed()
+                        && (!handover || o.identity == b.identity || o.endpoint == b.endpoint)
+                })
                 .cloned()
                 .collect();
             tokio::spawn(b.run(pool, after, runtime, failed));
@@ -284,15 +313,46 @@ impl Inventory {
             let p = inv.service.pool.lock().unwrap();
             p.workers.iter().filter_map(|w| w.backend.clone()).collect()
         });
+        // Workers that hold a port until they stop: the live ones and those still draining.
+        let busy: Vec<Arc<Backend>> = old
+            .iter()
+            .cloned()
+            .chain(previous.into_iter().flat_map(|inv| {
+                let r = inv.service.retiring.lock().unwrap();
+                r.iter()
+                    .filter(|b| !b.is_stopped())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }))
+            .collect();
         let mut workers = Vec::new();
         let mut start = Vec::new();
-        for (i, e) in cfg.exits.iter().enumerate() {
+        for i in 0..cfg.exits.len() {
+            let e = cfg.exits[i].clone();
             let key = Backend::key(&cfg, i)?;
             let same = old.iter().find(|b| b.id == e.id && b.key == key).cloned();
             let backend = match same {
                 Some(b) => b,
                 None => {
+                    // Handover: a new tunnel whose port is still held runs beside the old
+                    // one on a spare port of the same host, unless they share an identity.
+                    let identity = e
+                        .wg_config
+                        .as_deref()
+                        .and_then(|p| config::validate_wg(p).ok());
+                    if let Ok(mut addr) = e.socks.parse::<std::net::SocketAddr>()
+                        && policy.tuning.handover
+                        && identity.is_some()
+                        && busy.iter().any(|b| b.endpoint == e.socks)
+                        && !busy.iter().any(|b| b.identity == identity)
+                    {
+                        addr.set_port(0);
+                        let spare = std::net::TcpListener::bind(addr)?.local_addr()?;
+                        cfg.exits[i].socks = spare.to_string();
+                    }
                     let mut b = Backend::prepare(&cfg, i).await?;
+                    cfg.exits[i].socks = e.socks.clone();
+                    b.key = key;
                     b.keep(files.remove(&e.id));
                     let b = Arc::new(b);
                     start.push(b.clone());
