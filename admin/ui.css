@@ -2339,3 +2339,6 @@ button.pos:hover:enabled {
 .mullvad .relay > span:first-child {
   display: flex;
 }
+.mullvad .filters .suggest:has(> .flag) input {
+  padding-left: 40px;
+}
