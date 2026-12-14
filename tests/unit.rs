@@ -25,7 +25,6 @@ fn pool(policy: Mode) -> Shared {
                 min: 2,
                 max: 2,
                 passes: 1,
-                hold: 3,
                 ..Default::default()
             },
         },
@@ -55,23 +54,7 @@ async fn policies_and_expiration() {
         assert_ne!(n, last);
         last = n
     }
-    let p = pool(Mode::RandomTime);
-    let n = next(&p);
-    assert_eq!(next(&p), n);
-    p.lock().unwrap().policy.tuning.limit = 1;
-    let held = Lease::acquire(&p, None).unwrap();
-    assert_ne!(next(&p), n);
-    drop(held);
-    assert_eq!(next(&p), n);
-    advance(Duration::from_secs(2)).await;
-    let other = next(&p);
-    assert_ne!(other, n);
-    p.lock().unwrap().drain(other, true).unwrap();
-    assert_ne!(next(&p), other);
-    advance(Duration::from_secs(11)).await;
-    assert!(!p.lock().unwrap().available());
-    p.lock().unwrap().observe(n, 0, Some(1), "fresh");
-    assert_eq!(next(&p), n);
+    // Failover stays on its active exit until that exit fails, and never moves back.
     let p = pool(Mode::Failover);
     assert_eq!(next(&p), 0);
     p.lock().unwrap().fail(0, 0, "stopped");
@@ -79,9 +62,20 @@ async fn policies_and_expiration() {
     p.lock().unwrap().observe(0, 0, Some(7), "stale");
     assert_eq!(p.lock().unwrap().state(0), Health::Down);
     p.lock().unwrap().observe(0, 1, Some(2), "back");
+    assert_eq!(p.lock().unwrap().state(0), Health::Ready);
     assert_eq!(next(&p), 1);
     advance(Duration::from_secs(4)).await;
+    assert_eq!(next(&p), 1);
+    p.lock().unwrap().policy.tuning.limit = 1;
+    let held = Lease::acquire(&p, None).unwrap();
     assert_eq!(next(&p), 0);
+    drop(held);
+    p.lock().unwrap().policy.tuning.limit = 1024;
+    // Health evidence goes stale.
+    advance(Duration::from_secs(11)).await;
+    assert!(!p.lock().unwrap().available());
+    p.lock().unwrap().observe(2, 0, Some(1), "fresh");
+    assert_eq!(next(&p), 2);
     p.lock().unwrap().policy.tuning.total = 1;
     let ticket = Lease::acquire(&p, None).unwrap();
     assert!(Lease::acquire(&p, None).is_none());
@@ -307,8 +301,8 @@ async fn retry_only_transport_failures() {
     }
     fake.await.unwrap();
     let mut p = p.lock().unwrap();
-    // One transport failure is tolerated. The next one removes the exit.
-    assert_eq!((p.state(0), p.workers[0].failures), (Health::Ready, 1));
+    // One transport failure is tolerated as degraded. The next one removes the exit.
+    assert_eq!((p.state(0), p.workers[0].failures), (Health::Degraded, 1));
     let generation = p.workers[0].generation;
     p.observe(0, generation, None, "upstream transport failed");
     assert_eq!(p.state(0), Health::Down);
@@ -518,12 +512,7 @@ async fn truncated_upstream_responses() {
 
 #[test]
 fn no_healthy_exit_in_each_mode() {
-    for mode in [
-        Mode::RoundRobin,
-        Mode::Random,
-        Mode::RandomTime,
-        Mode::Failover,
-    ] {
+    for mode in [Mode::RoundRobin, Mode::Random, Mode::Failover] {
         let p = pool(mode);
         for i in 0..3 {
             p.lock().unwrap().observe(i, 0, None, "unavailable");
@@ -791,8 +780,10 @@ async fn stopped_health_checks_end_the_service() {
 
 #[test]
 fn reconfigure_keeps_surviving_choice() {
-    let p = pool(Mode::RandomTime);
+    let p = pool(Mode::Failover);
+    p.lock().unwrap().fail(0, 0, "stopped");
     let first = next(&p);
+    assert_eq!(first, 1);
     let mut p = p.lock().unwrap();
     let settings: Settings = toml::from_str(
         "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='127.0.0.1:9'",
@@ -811,17 +802,13 @@ fn reconfigure_keeps_surviving_choice() {
     policy.order.reverse();
     policy.revision += 1;
     p.reconfigure(workers.clone(), policy.clone());
-    assert_eq!(p.workers[p.last.unwrap()].id, ["a", "b", "c"][first]);
-    assert!(p.until.is_some());
+    assert_eq!(p.workers[p.last.unwrap()].id, "b");
     // A removed choice is forgotten.
-    let keep: Vec<_> = workers
-        .into_iter()
-        .filter(|w| w.id != ["a", "b", "c"][first])
-        .collect();
+    let keep: Vec<_> = workers.into_iter().filter(|w| w.id != "b").collect();
     policy.order.retain(|id| keep.iter().any(|w| &w.id == id));
     policy.disabled.clear();
     p.reconfigure(keep, policy);
-    assert!(p.last.is_none() && p.until.is_none());
+    assert!(p.last.is_none());
     // Workers that stop are removed without waiting for the failure limit.
     let generation = p.workers[0].generation;
     p.fail(0, generation, "worker stopped");
@@ -872,4 +859,370 @@ async fn replacements_wait_for_draining_workers() {
     .unwrap();
     new.retire();
     new.stopped().await;
+}
+
+fn tuned(ids: &[&str], mode: Mode, tuning: Tuning, backends: bool) -> Shared {
+    let order: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+    let settings: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='127.0.0.1:9'",
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let workers = order
+        .iter()
+        .map(|id| {
+            let mut w = Worker::new(id.clone(), String::new(), String::new(), false);
+            if backends {
+                w.backend = Some(Arc::new(
+                    rt.block_on(wirepivot::worker::Backend::prepare(&settings, 0))
+                        .unwrap(),
+                ));
+            }
+            w
+        })
+        .collect();
+    let policy = Policy {
+        revision: 1,
+        policy: mode,
+        order,
+        disabled: vec![],
+        tuning,
+    };
+    Arc::new(Mutex::new(Pool::new(policy, workers)))
+}
+fn up(p: &Shared, i: usize) {
+    let mut p = p.lock().unwrap();
+    let generation = p.workers[i].generation;
+    p.observe(i, generation, Some(5), "fixture")
+}
+fn down(p: &Shared, i: usize) {
+    let mut p = p.lock().unwrap();
+    let generation = p.workers[i].generation;
+    p.fail(i, generation, "fixture")
+}
+fn states(p: &Shared) -> Vec<Health> {
+    let p = p.lock().unwrap();
+    (0..p.workers.len()).map(|i| p.state(i)).collect()
+}
+
+#[test]
+fn open_sessions_spread_across_exits() {
+    // Long-lived sessions must not stack on one exit.
+    for mode in [Mode::RoundRobin, Mode::Random] {
+        let p = pool(mode);
+        let held: Vec<_> = (0..300)
+            .map(|_| Lease::acquire(&p, None).unwrap())
+            .collect();
+        let counts: Vec<u64> = p.lock().unwrap().workers.iter().map(|w| w.count).collect();
+        assert_eq!(counts.iter().sum::<u64>(), 300);
+        if mode == Mode::RoundRobin {
+            assert_eq!(counts, [100, 100, 100]);
+        } else {
+            assert!(counts.iter().all(|&n| n >= 60), "{counts:?}");
+        }
+        drop(held);
+    }
+    // Failover keeps everything on one exit.
+    let p = pool(Mode::Failover);
+    let held: Vec<_> = (0..50).map(|_| Lease::acquire(&p, None).unwrap()).collect();
+    assert_eq!(p.lock().unwrap().workers[0].count, 50);
+    assert!(held.iter().all(|l| l.lifetime.is_none()));
+}
+
+#[test]
+fn scheduled_sessions_get_their_own_lifetime() {
+    let p = pool(Mode::Random);
+    assert!(Lease::acquire(&p, None).unwrap().lifetime.is_none());
+    {
+        let mut p = p.lock().unwrap();
+        let t = &mut p.policy.tuning;
+        (t.schedule, t.min, t.max) = (true, 600, 2700);
+    }
+    let lives: Vec<_> = (0..50)
+        .map(|_| {
+            Lease::acquire(&p, None)
+                .unwrap()
+                .lifetime
+                .unwrap()
+                .as_secs()
+        })
+        .collect();
+    assert!(lives.iter().all(|s| (600..=2700).contains(s)));
+    assert!(lives.iter().any(|&s| s != lives[0]));
+    // The schedule only applies to random.
+    p.lock().unwrap().policy.policy = Mode::RoundRobin;
+    assert!(Lease::acquire(&p, None).unwrap().lifetime.is_none());
+}
+
+#[test]
+fn degraded_exits() {
+    let p = pool(Mode::Failover);
+    assert_eq!(next(&p), 0);
+    // One failed probe within the limit is degraded but still routable.
+    p.lock().unwrap().observe(0, 0, None, "probe failed");
+    assert_eq!(states(&p)[0], Health::Degraded);
+    assert_eq!(next(&p), 0);
+    // Treating degraded as failed moves failover to the next exit, and it stays there.
+    p.lock().unwrap().policy.tuning.degraded = true;
+    assert_eq!(next(&p), 1);
+    up(&p, 0);
+    assert_eq!(states(&p)[0], Health::Ready);
+    assert_eq!(next(&p), 1);
+    // Slow probes degrade an exit too.
+    p.lock().unwrap().policy.tuning.slow = 2;
+    assert_eq!(states(&p), [Health::Degraded; 3]);
+    // With every exit degraded, a degraded exit is still better than none.
+    assert_eq!(next(&p), 1);
+    p.lock().unwrap().policy.tuning.slow = 0;
+    assert_eq!(states(&p), [Health::Ready; 3]);
+    let events = p.lock().unwrap().events.clone();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.3 == "Active for failover" && e.2 == "b")
+    );
+}
+
+#[test]
+fn warm_pool_replaces_failed_exits() {
+    let tuning = Tuning {
+        passes: 1,
+        warm: 2,
+        ..Default::default()
+    };
+    let p = tuned(&["a", "b", "c", "d"], Mode::RoundRobin, tuning, true);
+    use Health::*;
+    assert_eq!(states(&p), [Warming, Warming, Cold, Cold]);
+    up(&p, 0);
+    up(&p, 1);
+    assert_eq!(states(&p), [Ready, Ready, Cold, Cold]);
+    // A failed exit stays warm until its replacement is ready.
+    down(&p, 0);
+    assert_eq!(states(&p), [Down, Ready, Warming, Cold]);
+    up(&p, 2);
+    assert_eq!(states(&p), [Cold, Ready, Ready, Cold]);
+    // Never-failed exits are used before ones that failed earlier.
+    down(&p, 1);
+    up(&p, 3);
+    assert_eq!(states(&p), [Cold, Cold, Ready, Ready]);
+    down(&p, 2);
+    assert_eq!(states(&p), [Warming, Cold, Down, Ready]);
+    // If the failed exit recovers first, the lowest priority extra goes cold.
+    up(&p, 2);
+    assert_eq!(states(&p), [Warming, Cold, Ready, Cold]);
+    up(&p, 0);
+    assert_eq!(states(&p), [Ready, Cold, Ready, Cold]);
+    {
+        let p = p.lock().unwrap();
+        let backends: Vec<_> = p.workers.iter().map(|w| w.warm).collect();
+        assert_eq!(backends, [true, false, true, false]);
+        assert!(p.events.iter().any(|e| e.3 == "Cold · replaced"));
+    }
+    // Degraded exits are replaced when they count as failed.
+    {
+        let mut p = p.lock().unwrap();
+        p.policy.tuning.degraded = true;
+        let generation = p.workers[0].generation;
+        p.observe(0, generation, None, "probe failed");
+    }
+    // d went cold without failing, so it starts before b, which failed.
+    assert_eq!(states(&p), [Degraded, Cold, Ready, Warming]);
+    up(&p, 3);
+    assert_eq!(states(&p), [Cold, Cold, Ready, Ready]);
+    // Disabled exits go cold. A lower limit cools the lowest priority.
+    let mut policy = p.lock().unwrap().policy.clone();
+    policy.disabled = vec!["a".into(), "b".into()];
+    p.lock().unwrap().install(policy.clone());
+    assert_eq!(states(&p), [Disabled, Disabled, Ready, Ready]);
+    policy.tuning.warm = 1;
+    p.lock().unwrap().install(policy.clone());
+    assert_eq!(states(&p), [Disabled, Disabled, Ready, Cold]);
+    // With no cold exit left, a failed exit stays and recovers in place.
+    down(&p, 2);
+    assert_eq!(states(&p)[2..], [Down, Warming]);
+    down(&p, 3);
+    assert_eq!(states(&p)[2..], [Down, Down]);
+    // No limit keeps every exit warm.
+    policy.tuning.warm = 0;
+    policy.disabled.clear();
+    p.lock().unwrap().install(policy.clone());
+    assert!(p.lock().unwrap().workers.iter().all(|w| w.warm));
+    // Disabling a warm exit cools it.
+    policy.tuning.warm = 2;
+    policy.disabled = vec!["a".into()];
+    p.lock().unwrap().install(policy);
+    assert_eq!(states(&p)[0], Disabled);
+    assert!(!p.lock().unwrap().workers[0].warm);
+}
+
+async fn probed(rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>, wait: u64) -> bool {
+    while rx.try_recv().is_ok() {}
+    tokio::time::timeout(Duration::from_millis(wait), rx.recv())
+        .await
+        .is_ok()
+}
+#[tokio::test]
+async fn cold_backends_stop_and_restart_their_checks() {
+    use tokio::{net::TcpListener, sync::mpsc};
+    use wirepivot::worker::{Backend, Runtime, connector};
+    // Each probe opens a connection to the exit's SOCKS address, so accepts count probes.
+    let mut probes = vec![];
+    let mut exits = String::new();
+    for id in ["a", "b"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        exits += &format!(
+            "[[exits]]\nid='{id}'\nsocks='{}'\n",
+            listener.local_addr().unwrap()
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+                let _ = tx.send(());
+            }
+        });
+        probes.push(rx);
+    }
+    let settings: Settings = toml::from_str(&format!(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n{exits}"
+    ))
+    .unwrap();
+    let a = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let b = Arc::new(Backend::prepare(&settings, 1).await.unwrap());
+    let runtime = Arc::new(Runtime {
+        urls: vec![probe("https://example.net").unwrap()],
+        tls: connector(&settings).unwrap(),
+        drain: Duration::from_millis(100),
+    });
+    // These backends belong to no pool, so their results change nothing else.
+    let p = pool(Mode::Failover);
+    let failed = Arc::new(tokio::sync::Notify::new());
+    b.heat(false);
+    for w in [&a, &b] {
+        tokio::spawn(
+            w.clone()
+                .run(p.clone(), vec![], runtime.clone(), failed.clone()),
+        );
+    }
+    let (mut pa, mut pb) = (probes.remove(0), probes.remove(0));
+    let quiet = Duration::from_millis(300);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(pa.try_recv().is_ok());
+    b.wake.notify_one();
+    assert!(!probed(&mut pb, 300).await);
+    // Cooling waits for open sessions, then stops the checks. Warming restarts them.
+    a.enter();
+    a.heat(false);
+    b.heat(true);
+    assert!(probed(&mut pb, 2000).await);
+    a.leave();
+    tokio::time::sleep(quiet).await;
+    a.wake.notify_one();
+    assert!(!probed(&mut pa, 300).await);
+    a.heat(true);
+    assert!(probed(&mut pa, 2000).await);
+    // Retirement ends a backend whether it is cold or still draining.
+    b.heat(false);
+    b.retire();
+    b.stopped().await;
+    a.enter();
+    a.heat(false);
+    a.retire();
+    a.leave();
+    a.stopped().await;
+}
+
+#[tokio::test]
+async fn scheduled_sessions_are_closed() {
+    use tokio::net::{TcpListener, TcpStream};
+    use wirepivot::{gateway::Gateway, worker::Backend};
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings: Settings = toml::from_str(&format!(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='{}'",
+        upstream.local_addr().unwrap()
+    ))
+    .unwrap();
+    let worker = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let p = pool(Mode::Random);
+    {
+        let mut p = p.lock().unwrap();
+        p.policy.disabled = vec!["b".into(), "c".into()];
+        p.workers[0].backend = Some(worker);
+        let t = &mut p.policy.tuning;
+        (t.schedule, t.min, t.max) = (true, 1, 1);
+    }
+    let g = Arc::new(Gateway::new(p.clone(), open()));
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = TcpStream::connect(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let socket = server.accept().await.unwrap().0;
+    let session = tokio::spawn(async move { g.serve(socket).await });
+    c.write_all(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut peer = upstream.accept().await.unwrap().0;
+    handshake(&mut peer, None).await.unwrap();
+    reply(&mut peer, false, 0).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let mut rest = Vec::new();
+    c.read_to_end(&mut rest).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    session.await.unwrap().unwrap();
+}
+
+#[test]
+fn durations_and_older_settings() {
+    for (text, secs) in [
+        ("45", 45),
+        ("45s", 45),
+        ("10m", 600),
+        ("1h30m", 5400),
+        ("2h", 7200),
+        ("1d", 86400),
+        (" 1m5s ", 65),
+    ] {
+        assert_eq!(parse_duration(text), Some(secs), "{text}");
+    }
+    for text in [
+        "",
+        "m",
+        "10x",
+        "5m1h",
+        "1m1m",
+        "10m5",
+        "99999999999999999999d",
+    ] {
+        assert_eq!(parse_duration(text), None, "{text}");
+    }
+    let base = "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\nexits=[{id='a',socks='127.0.0.1:9'}]\n";
+    let c: Settings = toml::from_str(&format!(
+        "{base}policy='random'\n[tuning]\nschedule=true\nmin='10m'\nmax=2700\nwarm=1\nslow=800\ndegraded=true"
+    ))
+    .unwrap();
+    let t = c.validate().unwrap().tuning;
+    assert_eq!(
+        (t.schedule, t.min, t.max, t.warm, t.slow, t.degraded),
+        (true, 600, 2700, 1, 800, true)
+    );
+    assert!(toml::from_str::<Settings>(&format!("{base}[tuning]\nmin='soon'")).is_err());
+    // Older releases saved random_time and a failback delay. They load as random, unscheduled.
+    let c: Settings = toml::from_str(&format!(
+        "{base}policy='random_time'\n[tuning]\nmin=15\nmax=45\nhold=10"
+    ))
+    .unwrap();
+    let policy = c.validate().unwrap();
+    assert_eq!(
+        (policy.policy, policy.tuning.schedule),
+        (Mode::Random, false)
+    );
+    let json = serde_json::to_value(&policy).unwrap();
+    assert_eq!(json["policy"], "random");
+    assert!(json["tuning"].get("hold").is_none());
+    for bad in ["warm=129", "slow=60001", "max=604801"] {
+        let c: Settings = toml::from_str(&format!("{base}[tuning]\n{bad}")).unwrap();
+        assert!(c.validate().is_err(), "{bad}");
+    }
 }

@@ -66,18 +66,32 @@ pub enum Mode {
     #[default]
     RoundRobin,
     Failover,
+    // Earlier releases had a shared random window. It loads as plain random with
+    // the schedule off, so an upgrade never starts closing sessions on its own.
+    #[serde(alias = "random_time")]
     Random,
-    RandomTime,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tuning {
+    // Random only: close each session after a random lifetime between min and max.
+    pub schedule: bool,
+    #[serde(deserialize_with = "duration")]
     pub min: u64,
+    #[serde(deserialize_with = "duration")]
     pub max: u64,
     pub interval: u64,
     pub timeout: u64,
     pub passes: u64,
     pub failures: u64,
+    // Probe latency in milliseconds above which a ready exit counts as degraded. 0 is off.
+    pub slow: u64,
+    // Treat degraded exits as failed: failover moves off them and the warm pool replaces them.
+    pub degraded: bool,
+    // Most exits kept running at once. 0 keeps every exit warm.
+    pub warm: u64,
+    // Accepted from older state files. Failover no longer returns on its own.
+    #[serde(skip_serializing)]
     pub hold: u64,
     pub total: u64,
     pub limit: u64,
@@ -87,13 +101,17 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            min: 15,
-            max: 45,
+            schedule: false,
+            min: 600,
+            max: 2700,
             interval: 5,
             timeout: 2,
             passes: 2,
             failures: 2,
-            hold: 10,
+            slow: 0,
+            degraded: false,
+            warm: 0,
+            hold: 0,
             total: 4096,
             limit: 1024,
             budget: 4,
@@ -124,7 +142,7 @@ impl Policy {
             "invalid disabled exits"
         );
         ensure!(
-            t.min > 0 && t.min <= t.max && t.max <= 86400,
+            t.min > 0 && t.min <= t.max && t.max <= 604_800,
             "invalid rotation range"
         );
         ensure!(
@@ -133,7 +151,7 @@ impl Policy {
                 && t.interval <= 300
                 && (1..=20).contains(&t.passes)
                 && (1..=20).contains(&t.failures)
-                && t.hold <= 3600,
+                && t.slow <= 60_000,
             "invalid health thresholds"
         );
         ensure!(
@@ -141,10 +159,54 @@ impl Policy {
                 && t.limit <= t.total
                 && t.total <= 1_000_000
                 && (1..=120).contains(&t.budget)
-                && (1..=86400).contains(&t.idle),
+                && (1..=86400).contains(&t.idle)
+                && t.warm <= 128,
             "invalid limits"
         );
         Ok(())
+    }
+}
+// Parse 45s, 10m, 1h30m, 2h or 1d. A bare number is seconds.
+pub fn parse_duration(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Ok(n) = text.parse() {
+        return Some(n);
+    }
+    let (mut total, mut digits, mut last) = (0u64, String::new(), u64::MAX);
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        let unit = match c {
+            'd' => 86400,
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            _ => return None,
+        };
+        // Units must be given largest first, once each.
+        if digits.is_empty() || unit >= last {
+            return None;
+        }
+        last = unit;
+        total = total.checked_add(digits.parse::<u64>().ok()?.checked_mul(unit)?)?;
+        digits.clear();
+    }
+    (digits.is_empty() && last != u64::MAX).then_some(total)
+}
+fn duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Seconds(u64),
+        Text(String),
+    }
+    match Value::deserialize(d)? {
+        Value::Seconds(n) => Ok(n),
+        Value::Text(s) => parse_duration(&s).ok_or_else(|| {
+            serde::de::Error::custom("expected a duration such as 45s, 10m or 1h30m")
+        }),
     }
 }
 pub fn read(path: &Path, private: bool) -> Result<String> {

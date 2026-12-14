@@ -340,7 +340,9 @@ wg_config="{client}"
     def ready(n):
         def check():
             assert service.poll() is None
-            return sum(e["state"] == "Ready" for e in request()["exits"]) == n
+            # Degraded exits still take new connections.
+            routable = ("Ready", "Degraded")
+            return sum(e["state"] in routable for e in request()["exits"]) == n
 
         try:
             until(check)
@@ -429,14 +431,23 @@ wg_config="{client}"
         f"{pairs * 2} new streams in {time.monotonic() - started:.2f}s, {pairs} per exit",
         flush=True,
     )
+    # Random with a schedule spreads new streams and closes each one after its lifetime.
+    policy = request()["policy"]
+    policy["policy"] = "random"
+    policy["tuning"].update(schedule=True, min=1, max=1)
+    request("policy", policy)
+    assert once() != once()
+    held, reader, _ = connect()
+    opened = time.monotonic()
+    assert reader.read(1) == b""
+    assert time.monotonic() - opened >= 0.9
+    reader.close()
+    held.close()
     policy = request()["policy"]
     slow = stack.enter_context(socket.create_connection((HOST, proxy), timeout=7))
     slow.sendall(b"\x05")
-    policy["tuning"]["idle"] = 1
-    policy["policy"] = "random_time"
+    policy["tuning"].update(idle=1, schedule=False)
     request("policy", policy)
-    assert once() == once()
-    assert request()["remaining"] is not None
     idle, reader, _ = connect()
     assert reader.read(1) == b""
     reader.close()
@@ -457,6 +468,19 @@ wg_config="{client}"
     s.close()
     f.close()
     request("change", {"action": "resume", "id": "a"})
+    # A warm pool of one stops the second worker process and starts it again on demand.
+    workers = lambda: len(sp.check_output(["pgrep", "-P", str(service.pid)]).split())
+    policy = request()["policy"]
+    policy["tuning"]["warm"] = 1
+    request("policy", policy)
+    until(lambda: [e["state"] for e in request()["exits"]] == ["Ready", "Cold"], 10)
+    until(lambda: workers() == 1, 10)
+    assert once() == b"a"
+    policy = request()["policy"]
+    policy["tuning"]["warm"] = 0
+    request("policy", policy)
+    ready(2)
+    assert workers() == 2
     # Force worker restart. The other process keeps serving.
     killed = int(sp.check_output(["pgrep", "-P", str(service.pid)]).split()[0])
     os.kill(killed, signal.SIGKILL)

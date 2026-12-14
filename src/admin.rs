@@ -119,7 +119,9 @@ impl Control {
                 .validate(&p.policy.order)
                 .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
             if !p.workers.iter().enumerate().any(|(i, w)| {
-                !policy.disabled.contains(&w.id) && !w.draining && p.health(i) == Health::Ready
+                !policy.disabled.contains(&w.id)
+                    && !w.draining
+                    && matches!(p.health(i), Health::Ready | Health::Degraded)
             }) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
@@ -206,8 +208,7 @@ async fn status(State(app): State<App>) -> Json<Value> {
         "endpoint":effective, "listen":listen, "loopback":listen.ip().to_canonical().is_loopback(),
         "local_ips":ips, "automatic_endpoint":automatic, "client_endpoint":custom,
         "policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,
-        "uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now(),
-        "remaining":p.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs())
+        "uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now()
     }))
 }
 #[derive(Deserialize)]
