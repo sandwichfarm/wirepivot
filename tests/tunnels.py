@@ -122,7 +122,11 @@ class Origin(socketserver.StreamRequestHandler):
         self.connection.settimeout(4 if self.server.tls else 180)
         if self.server.tls:
             with self.server.tls.wrap_socket(self.connection, server_side=True) as conn:
-                conn.recv(4096)
+                # Exit a serves a download for speed tests. Exit b only answers probes.
+                if b"/speed" in conn.recv(4096) and self.server.label == b"a":
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    conn.sendall(bytes(1_200_000))
+                    return
                 conn.sendall(
                     (b"HTTP/1.0" if self.server.label == b"b" else b"HTTP/1.1")
                     + b" 204 No Content\r\nConnection: close\r\n\r\n"
@@ -566,6 +570,18 @@ wg_config="{client}"
     request("policy", policy)
     ready(2)
     assert workers() == 2
+    # Speed selection tests each exit through its tunnel, one at a time, and
+    # then prefers the fastest. Exit b's origin refuses the download.
+    original = request()["policy"]
+    speed = dict(url=f"https://{IP}:8443/speed", every=60, size=2, prefer="fastest", floor=0)
+    tuning = dict(original["tuning"], select="speed", speed=speed)
+    request("policy", dict(original, policy="round_robin", tuning=tuning))
+    until(lambda: all(e["worker"]["tested"] for e in request()["exits"]), 30)
+    speeds = [e["worker"]["speed"] for e in request()["exits"]]
+    assert speeds[0] > 0 and speeds[1] is None, speeds
+    assert request()["exits"][0]["continent"] is None
+    assert [once(), once()] == [b"a", b"a"]
+    request("policy", dict(request()["policy"], policy=original["policy"], tuning=original["tuning"]))
     # Force worker restart. The other process keeps serving.
     killed = int(sp.check_output(["pgrep", "-P", str(service.pid)]).split()[0])
     os.kill(killed, signal.SIGKILL)

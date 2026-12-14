@@ -1955,3 +1955,357 @@ fn handover_is_off_by_default_and_left_out_of_state() {
     .unwrap();
     assert!(parsed.tuning.handover);
 }
+
+// Exits at (id, city, country), all ready, under one strategy and tuning.
+fn placed(exits: &[(&str, &str, &str)], mode: Mode, tuning: Tuning) -> Shared {
+    let order: Vec<String> = exits.iter().map(|e| e.0.to_string()).collect();
+    let workers = exits
+        .iter()
+        .map(|(id, city, cc)| Worker::new(id.to_string(), city.to_string(), cc.to_string(), false))
+        .collect();
+    let policy = Policy {
+        revision: 1,
+        policy: mode,
+        order,
+        disabled: vec![],
+        tuning: Tuning {
+            passes: 1,
+            ..tuning
+        },
+        pools: vec![],
+        rules: vec![],
+        default_route: Route::Default,
+    };
+    let p = Arc::new(Mutex::new(Pool::new(policy, workers)));
+    for i in 0..exits.len() {
+        if p.lock().unwrap().workers[i].warm {
+            up(&p, i)
+        }
+    }
+    p
+}
+fn spread(level: Level) -> Tuning {
+    Tuning {
+        select: Select::Spread,
+        spread: level,
+        ..Default::default()
+    }
+}
+fn picks(p: &Shared, n: usize) -> Vec<usize> {
+    (0..n).map(|_| next(p)).collect()
+}
+const PLACES: [(&str, &str, &str); 4] = [
+    ("a", "Berlin", "de"),
+    ("b", "Munich", "DE"),
+    ("c", "Paris", "fr"),
+    ("d", "Tokyo", "jp"),
+];
+
+#[test]
+fn places_and_continents() {
+    use wirepivot::places::{apart, continent, place};
+    assert_eq!(continent("DE"), Some("Europe"));
+    assert_eq!(continent("jp"), Some("Asia"));
+    for unknown in ["", "xx", "deu", "e"] {
+        assert_eq!(continent(unknown), None);
+    }
+    let w = |city: &str, cc: &str| Worker::new("x".into(), city.into(), cc.into(), false);
+    let (berlin, munich, paris, tokyo) = (
+        w("Berlin", "de"),
+        w(" munich ", "DE"),
+        w("Paris", "fr"),
+        w("Tokyo", "jp"),
+    );
+    assert_eq!(place(&munich, Level::City).unwrap(), "de/munich");
+    assert_eq!(place(&w("", "de"), Level::City), None);
+    assert_eq!(place(&w("", ""), Level::Country), None);
+    assert!(apart(&berlin, &munich, Level::City));
+    assert!(!apart(&berlin, &munich, Level::Country));
+    assert!(apart(&berlin, &paris, Level::Country));
+    assert!(!apart(&berlin, &paris, Level::Continent));
+    assert!(apart(&paris, &tokyo, Level::Continent));
+    // Missing cities still count as apart when the countries differ.
+    assert!(apart(&w("", "de"), &paris, Level::City));
+    assert!(!apart(&w("", "de"), &munich, Level::City));
+    // Nothing is known about an exit without a country.
+    assert!(!apart(&w("", ""), &tokyo, Level::City));
+    assert!(!apart(
+        &w("Lab City", "zz"),
+        &w("Lab City", "zz"),
+        Level::City
+    ));
+}
+
+#[test]
+fn diverse_round_robin_moves_between_places() {
+    let country = |p: &Shared, i: usize| p.lock().unwrap().workers[i].country.to_lowercase();
+    let p = placed(&PLACES, Mode::RoundRobin, spread(Level::Country));
+    let seq = picks(&p, 40);
+    for pair in seq.windows(2) {
+        assert_ne!(country(&p, pair[0]), country(&p, pair[1]), "{seq:?}");
+    }
+    // Every exit still gets turns: the preference never starves one.
+    for i in 0..4 {
+        assert!(seq.iter().filter(|&&s| s == i).count() >= 5, "{seq:?}");
+    }
+    // A continent apart: Europe and Asia alternate.
+    let p = placed(&PLACES, Mode::RoundRobin, spread(Level::Continent));
+    let seq = picks(&p, 12);
+    for pair in seq.windows(2) {
+        assert!(pair.contains(&3), "{seq:?}");
+    }
+    // A different city is enough, so the two German exits may follow each other.
+    let p = placed(&PLACES[..2], Mode::RoundRobin, spread(Level::City));
+    assert_eq!(picks(&p, 4), [0, 1, 0, 1]);
+    // When every exit is in one place, any exit still serves.
+    let p = placed(&PLACES[..2], Mode::RoundRobin, spread(Level::Country));
+    assert_eq!(picks(&p, 4), [0, 1, 0, 1]);
+    let p = placed(
+        &[("a", "", ""), ("b", "", "")],
+        Mode::RoundRobin,
+        spread(Level::City),
+    );
+    assert_eq!(picks(&p, 3), [0, 1, 0]);
+}
+
+#[test]
+fn diverse_random_and_failover() {
+    let p = placed(&PLACES, Mode::Random, spread(Level::Country));
+    let seq = picks(&p, 300);
+    for pair in seq.windows(2) {
+        let germany = |i: usize| i < 2;
+        assert!(!(germany(pair[0]) && germany(pair[1])), "{seq:?}");
+        assert_ne!(pair[0], pair[1]);
+    }
+    // Failover stays put, and on failure moves to another country first.
+    let p = placed(&PLACES, Mode::Failover, spread(Level::Country));
+    assert_eq!(picks(&p, 3), [0, 0, 0]);
+    down(&p, 0);
+    assert_eq!(picks(&p, 3), [2, 2, 2]);
+    // The old exit's recovery does not move it back.
+    up(&p, 0);
+    assert_eq!(next(&p), 2);
+    // Another continent, when there is one.
+    let p = placed(&PLACES, Mode::Failover, spread(Level::Continent));
+    assert_eq!(next(&p), 0);
+    down(&p, 0);
+    assert_eq!(next(&p), 3);
+    down(&p, 3);
+    assert_eq!(next(&p), 1);
+}
+
+#[test]
+fn diverse_warm_pool_starts_exits_elsewhere() {
+    let tuning = Tuning {
+        warm: 2,
+        ..spread(Level::Country)
+    };
+    let p = placed(&PLACES, Mode::RoundRobin, tuning.clone());
+    use Health::*;
+    assert_eq!(states(&p), [Ready, Cold, Ready, Cold]);
+    // The replacement for a failed exit is apart from the exits still serving.
+    down(&p, 2);
+    assert_eq!(states(&p), [Ready, Cold, Down, Warming]);
+    let p = placed(
+        &PLACES,
+        Mode::RoundRobin,
+        Tuning {
+            warm: 2,
+            ..spread(Level::Continent)
+        },
+    );
+    assert_eq!(states(&p), [Ready, Cold, Cold, Ready]);
+    // Without a place apart, the next cold exit in order starts.
+    let germany = [PLACES[0], PLACES[1], ("e", "Hamburg", "de")];
+    let p = placed(&germany, Mode::RoundRobin, tuning);
+    down(&p, 0);
+    assert_eq!(states(&p), [Down, Ready, Warming]);
+}
+
+fn timed(speeds: &[Option<f64>], mode: Mode, tuning: Tuning) -> Shared {
+    let exits: Vec<(String, &str, &str)> = (0..speeds.len())
+        .map(|i| (((b'a' + i as u8) as char).to_string(), "", ""))
+        .collect();
+    let exits: Vec<(&str, &str, &str)> = exits.iter().map(|e| (e.0.as_str(), e.1, e.2)).collect();
+    let p = placed(&exits, mode, Tuning { warm: 0, ..tuning });
+    for (i, s) in speeds.iter().enumerate() {
+        p.lock().unwrap().workers[i].speed = *s;
+    }
+    p
+}
+fn speed(prefer: Prefer, floor: u64) -> Tuning {
+    Tuning {
+        select: Select::Speed,
+        speed: Speed {
+            prefer,
+            floor,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+fn shares(p: &Shared, n: usize) -> Vec<usize> {
+    let mut out = vec![0; p.lock().unwrap().workers.len()];
+    for i in picks(p, n) {
+        out[i] += 1
+    }
+    out
+}
+
+#[test]
+fn speed_selection() {
+    let fast = [Some(10.), Some(50.), Some(100.)];
+    // Fastest sends everything to the fastest usable exit.
+    for mode in [Mode::RoundRobin, Mode::Random, Mode::Failover] {
+        let p = timed(&fast, mode, speed(Prefer::Fastest, 0));
+        assert_eq!(picks(&p, 3), [2, 2, 2]);
+        down(&p, 2);
+        assert_eq!(next(&p), 1);
+    }
+    // Weighted round robin shares in proportion to speed.
+    let p = timed(&fast, Mode::RoundRobin, speed(Prefer::Weighted, 0));
+    assert_eq!(shares(&p, 160), [10, 50, 100]);
+    let p = timed(&fast, Mode::Random, speed(Prefer::Weighted, 0));
+    let s = shares(&p, 1600);
+    assert!(s[0] < s[1] && s[1] < s[2] && s[0] > 30, "{s:?}");
+    // Failover picks the fastest, then the next fastest on failure, and stays.
+    let p = timed(&fast, Mode::Failover, speed(Prefer::Weighted, 0));
+    assert_eq!(next(&p), 2);
+    down(&p, 2);
+    assert_eq!(next(&p), 1);
+    up(&p, 2);
+    assert_eq!(next(&p), 1);
+    // A floor keeps slow exits out while faster ones are usable.
+    let p = timed(&fast, Mode::RoundRobin, speed(Prefer::Weighted, 20));
+    assert_eq!(shares(&p, 150)[0], 0);
+    down(&p, 1);
+    down(&p, 2);
+    assert_eq!(next(&p), 0);
+    // Untested exits share like the average and rank after tested ones.
+    let p = timed(
+        &[None, Some(30.), Some(10.)],
+        Mode::RoundRobin,
+        speed(Prefer::Weighted, 0),
+    );
+    assert_eq!(shares(&p, 60), [20, 30, 10]);
+    let p = timed(&[None, None], Mode::RoundRobin, speed(Prefer::Weighted, 0));
+    assert_eq!(shares(&p, 4), [2, 2]);
+    let p = timed(&[None, Some(1.)], Mode::Random, speed(Prefer::Fastest, 0));
+    assert_eq!(next(&p), 1);
+    // Weighted turns survive a slower exit dropping out and returning.
+    let p = timed(&fast, Mode::RoundRobin, speed(Prefer::Weighted, 0));
+    down(&p, 0);
+    shares(&p, 100);
+    up(&p, 0);
+    let s = shares(&p, 160);
+    for (got, want) in s.iter().zip([10, 50, 100]) {
+        assert!(got.abs_diff(want) <= 2, "{s:?}");
+    }
+}
+
+#[test]
+fn speed_tests_and_warm_starts() {
+    let p = timed(&[None, None], Mode::RoundRobin, Tuning::default());
+    assert!(p.lock().unwrap().speed_test(0).is_none());
+    let p = timed(&[None, None], Mode::RoundRobin, speed(Prefer::Weighted, 0));
+    {
+        let mut p = p.lock().unwrap();
+        assert_eq!(p.speed_test(0).unwrap().every, 1800);
+        p.measured(0, Ok(100.));
+        p.measured(0, Ok(50.));
+        assert_eq!(p.workers[0].speed, Some(75.));
+        assert!(p.speed_test(0).is_none());
+        // A failed test keeps the last result and waits for the next turn.
+        p.measured(1, Err(anyhow::anyhow!("timed out")));
+        assert_eq!(
+            (p.workers[1].speed, p.speed_test(1).is_none()),
+            (None, true)
+        );
+        p.workers[0].tested = Some(now() - 1800);
+        assert!(p.speed_test(0).is_some());
+        let generation = p.workers[0].generation;
+        p.fail(0, generation, "down");
+        assert!(p.speed_test(0).is_none());
+    }
+    // The warm pool starts the fastest measured exits first.
+    let order: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+    let workers = order
+        .iter()
+        .zip([Some(5.), None, Some(80.)])
+        .map(|(id, s)| {
+            let mut w = Worker::new(id.clone(), String::new(), String::new(), false);
+            w.speed = s;
+            w
+        })
+        .collect();
+    let policy = Policy {
+        revision: 1,
+        policy: Mode::RoundRobin,
+        order,
+        disabled: vec![],
+        tuning: Tuning {
+            warm: 2,
+            ..speed(Prefer::Weighted, 0)
+        },
+        pools: vec![],
+        rules: vec![],
+        default_route: Route::Default,
+    };
+    let p = Pool::new(policy, workers);
+    let warm: Vec<bool> = p.workers.iter().map(|w| w.warm).collect();
+    assert_eq!(warm, [true, false, true]);
+}
+
+#[test]
+fn selection_settings_are_checked_and_left_out_of_state() {
+    let off = serde_json::to_value(Tuning::default()).unwrap();
+    for key in ["select", "spread", "speed"] {
+        assert!(off.get(key).is_none(), "{key}");
+    }
+    let rotation = serde_json::to_value(Rotation::default()).unwrap();
+    assert!(rotation.get("select").is_none());
+    let on = serde_json::to_value(speed(Prefer::Fastest, 5)).unwrap();
+    assert_eq!(on["select"], "speed");
+    assert_eq!(on["speed"]["prefer"], "fastest");
+    let parsed: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n\
+         [tuning]\nselect='spread'\nspread='continent'\n[tuning.speed]\nevery='1h'\n\
+         [[pools]]\nname='p'\n[pools.rotation]\nselect='speed'\n[pools.rotation.speed]\nsize=50",
+    )
+    .unwrap();
+    assert_eq!(parsed.tuning.select, Select::Spread);
+    assert_eq!(parsed.tuning.spread, Level::Continent);
+    assert_eq!(parsed.tuning.speed.every, 3600);
+    let pool = parsed.pools[0].rotation.apply(&parsed.tuning);
+    assert_eq!((pool.select, pool.speed.size), (Select::Speed, 50));
+    let mut policy = Policy {
+        revision: 1,
+        policy: Mode::RoundRobin,
+        order: vec![],
+        disabled: vec![],
+        tuning: Tuning::default(),
+        pools: vec![],
+        rules: vec![],
+        default_route: Route::Default,
+    };
+    assert!(policy.validate(&[]).is_ok());
+    for (every, size, floor, url) in [
+        (59, 10, 0, SPEED_URL),
+        (1800, 0, 0, SPEED_URL),
+        (1800, 1001, 0, SPEED_URL),
+        (1800, 10, 100_001, SPEED_URL),
+        (1800, 10, 0, "http://speed.example/file"),
+    ] {
+        policy.tuning.speed = Speed {
+            every,
+            size,
+            floor,
+            url: url.into(),
+            prefer: Prefer::Weighted,
+        };
+        assert!(
+            policy.validate(&[]).is_err(),
+            "{every} {size} {floor} {url}"
+        );
+    }
+}
