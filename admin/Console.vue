@@ -121,6 +121,9 @@ function readSpeed(s) {
   return { ...out, every: format(out.every) };
 }
 const writeSpeed = (s) => ({ ...s, every: parse(s.every) });
+// Speed settings only count while speed is selected. Otherwise send the
+// defaults, so a field left half-edited cannot fail the save.
+const speedOf = (p) => writeSpeed(p.select === "speed" ? p.speed : readSpeed());
 const fields = {
   interval: "Probe interval",
   timeout: "Probe timeout",
@@ -315,7 +318,7 @@ function pack() {
       ...tuning,
       min: parse(min),
       max: parse(max),
-      speed: writeSpeed(tuning.speed),
+      speed: speedOf(tuning),
     },
     order: order.map((i) => exits.value[i].id),
     disabled: exits.value.filter((_, i) => !enabled[i]).map((e) => e.id),
@@ -324,7 +327,7 @@ function pack() {
       policy: modes[p.policy],
       rotation: {
         ...pick(p, [...own, "select", "spread"]),
-        speed: writeSpeed(p.speed),
+        speed: speedOf(p),
         min: parse(p.min),
         max: parse(p.max),
       },

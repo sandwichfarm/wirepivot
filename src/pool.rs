@@ -220,7 +220,9 @@ impl Pool {
             self.hits = vec![0; p.rules.len() + 1];
         }
         // Turning handover off, or disabling the exit, lets a standby tunnel drain now.
+        // Turns start again with the groups' clocks, so a new exit cannot take every pick.
         for w in &mut self.workers {
+            w.pass = 0.;
             if !p.tuning.handover || p.disabled.contains(&w.id) {
                 w.standby.take().iter().for_each(|b| b.release())
             }

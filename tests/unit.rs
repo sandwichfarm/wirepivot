@@ -2204,6 +2204,31 @@ fn speed_selection() {
 }
 
 #[test]
+fn added_exits_join_weighted_turns() {
+    let p = timed(
+        &[Some(10.), Some(50.), Some(100.)],
+        Mode::RoundRobin,
+        speed(Prefer::Weighted, 0),
+    );
+    shares(&p, 300);
+    {
+        let mut p = p.lock().unwrap();
+        let mut workers = p.workers.clone();
+        let mut added = Worker::new("d".into(), String::new(), String::new(), false);
+        added.speed = Some(100.);
+        workers.push(added);
+        let mut policy = p.policy.clone();
+        policy.order.push("d".into());
+        p.reconfigure(workers, policy);
+        p.observe(3, 0, Some(5), "fixture");
+    }
+    let s = shares(&p, 260);
+    for (got, want) in s.iter().zip([10, 50, 100, 100]) {
+        assert!(got.abs_diff(want) <= 2, "{s:?}");
+    }
+}
+
+#[test]
 fn speed_tests_and_warm_starts() {
     let p = timed(&[None, None], Mode::RoundRobin, Tuning::default());
     assert!(p.lock().unwrap().speed_test(0).is_none());
