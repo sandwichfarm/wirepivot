@@ -6,6 +6,7 @@ const pages = [
   ["Configuration", "/config"],
   ["Admin console", "/admin"],
   ["Containers", "/docker"],
+  ["Route a whole app", "/tunpivot"],
   ["Security & troubleshooting", "/security"],
 ].map(([text, link]) => ({ text, link }));
 export default defineConfig({

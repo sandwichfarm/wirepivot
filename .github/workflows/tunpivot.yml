@@ -1,0 +1,64 @@
+name: tunpivot
+# The sidecar image is separate from the gateway. Its files are not gateway inputs, so a
+# change here never releases or deploys wirepivot.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &inputs
+      - 'tunpivot/**'
+      - '.github/workflows/tunpivot.yml'
+  pull_request:
+    paths: *inputs
+permissions:
+  contents: read
+concurrency:
+  group: tunpivot-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch the newest released gateway
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'wirepivot-linux-amd64.tar.gz' --pattern SHA256SUMS --dir "$RUNNER_TEMP/wp"
+          cd "$RUNNER_TEMP/wp"
+          sha256sum --check --ignore-missing SHA256SUMS
+          tar -xzf wirepivot-linux-amd64.tar.gz wirepivot
+      - name: Route a lab app through tunpivot and wirepivot
+        env:
+          WIREPIVOT_BIN: ${{ runner.temp }}/wp/wirepivot
+        run: tunpivot/test/run.sh
+  publish:
+    needs: lab
+    if: |
+      github.repository == 'sandwichfarm/wirepivot' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build both architectures and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/tp-registry"
+          mkdir -p "$DOCKER_CONFIG"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
+          docker buildx create --use --name tunpivot
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/tunpivot"
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --tag "$image:latest" --tag "$image:${GITHUB_SHA:0:12}" tunpivot
+          rm -rf "$DOCKER_CONFIG"

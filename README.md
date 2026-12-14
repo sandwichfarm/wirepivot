@@ -20,7 +20,7 @@ target/release/wirepivot check /etc/wirepivot/gateway.toml
 target/release/wirepivot serve /etc/wirepivot/gateway.toml
 ```
 
-Wait for successful checks, then use a client such as `curl --proxy socks5h://127.0.0.1:1080 https://example.org/`. See [container usage](docs/docker.md) for a Compose network example.
+Wait for successful checks, then use a client such as `curl --proxy socks5h://127.0.0.1:1080 https://example.org/`. See [container usage](docs/docker.md) for a Compose network example. To send every TCP connection of a container through the gateway without proxy settings, add the [tunpivot sidecar](docs/tunpivot.md).
 
 A failed exit stops receiving new streams once detected. Established TCP streams cannot migrate, and client software must reconnect if the original route breaks. All-down means refusal. There is no direct-to-target fallback. UDP and ordinary HTTP forwarding are unsupported.
 
