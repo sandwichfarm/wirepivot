@@ -72,6 +72,7 @@ test("landing page and operator guide", async (t) => {
     "admin",
     "config",
     "docker",
+    "tunpivot",
     "security",
   ]) {
     const response = await p.goto(

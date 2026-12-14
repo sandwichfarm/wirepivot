@@ -14,4 +14,4 @@ Many apps can connect at once. Each TCP connection gets its own upstream connect
 - [Choose a policy](./routing.md) and learn what happens to existing connections during failover.
 - [Configure limits](./config.md), [use the console](./admin.md) or [run on Docker](./docker.md).
 
-Wirepivot supports SOCKS5 CONNECT and HTTP/1.1 CONNECT. UDP, BIND, ordinary HTTP forwarding and transparent system routing are outside its scope. The source and release downloads currently require access to the private repository.
+Wirepivot supports SOCKS5 CONNECT and HTTP/1.1 CONNECT. UDP, BIND and ordinary HTTP forwarding are outside its scope. To send all TCP traffic of a container without proxy settings, [route a whole app](./tunpivot.md) with the tunpivot sidecar. The source and release downloads currently require access to the private repository.

@@ -8,6 +8,7 @@ on:
       - 'docs/**'
       - 'examples/*.toml'
       - 'compose.yaml'
+      - 'tunpivot/compose.yaml'
       - 'package*.json'
       - 'tests/site.test.mjs'
       - 'tests/publish.test.mjs'
