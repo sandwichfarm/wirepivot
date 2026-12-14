@@ -945,8 +945,8 @@ async function copy() {
             </div>
           </div>
           <div class="alert">
-            <Info />Each exit gets a free loopback port unless you set one. New
-            exits start in one restart-free step and route once health checks
+            <Info />Each exit gets a free loopback port unless you set one.
+            Other exits keep running. New ones route once their health checks
             pass.
           </div>
           <div class="flex">
