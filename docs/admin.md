@@ -46,7 +46,7 @@ Overview shows active streams, readiness, throughput and recent checks. The char
 
 ## Change policy
 
-Edit rotation order, enabled exits, time ranges, thresholds and connection limits. Review the diff before applying. A successful update writes a new revision to disk and changes routing for new connections. Review rollback restores the previous settings as a new revision within the current session. A stale revision must be refreshed before saving.
+Edit the rotation strategy and its schedule, the warm pool, rotation order, enabled exits, thresholds and connection limits. Schedule bounds accept durations such as 45s, 10m or 1h30m. With more than 8 exits, the order list adds a filter, Warm/Cold/Off tabs, move to top and bottom, and a position you can click and type. The overview folds cold exits into one row. Review the diff before applying. A successful update writes a new revision to disk and changes routing for new connections. Review rollback restores the previous settings as a new revision within the current session. A stale revision must be refreshed before saving.
 
 A persisted policy takes precedence over startup policy and tuning. Existing order and disabled settings follow exit IDs. New IDs go at the end. Keep at least one enabled exit when the pool is nonempty.
 

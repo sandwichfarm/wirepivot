@@ -12,7 +12,7 @@ Use TOML. Unknown fields fail validation. Bootstrap changes require restarting t
 | clients | List of allowed client CIDRs. Required for non-loopback listeners |
 | allow_private | List of explicit exceptions to reserved destination IP restrictions |
 | allow_domains | Accept DNS names for resolution by the upstream. Default false |
-| policy | [Selection mode](./routing.md), defaults to round_robin |
+| policy | [Selection mode](./routing.md): round_robin (default), random or failover. The older random_time loads as random with the schedule off |
 | drain_seconds | Grace period for streams on shutdown and on a replaced or removed exit, default 30 |
 | wireproxy | Absolute path to a trusted executable for managed exits |
 | probe_urls | One to eight HTTPS URLs that return 204 |
@@ -34,15 +34,18 @@ A managed worker requires **wg_config** and a loopback SOCKS address. Wirepivot 
 
 ## Tuning
 
-All time values are seconds. Set these keys under **[tuning]**.
+Time values are seconds. **min** and **max** also accept durations such as `"45s"`, `"10m"`, `"1h30m"` or `"2h"`. Set these keys under **[tuning]**.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| min / max | 15 / 45 | Random window bounds, 1–86400 |
+| schedule | false | Random only. Close each session after a random lifetime so the client reconnects onto a fresh exit |
+| min / max | 10m / 45m | Session lifetime bounds for the schedule, up to 7 days |
 | interval / timeout | 5 / 2 | Probe spacing up to 300 and a shorter positive deadline |
 | passes | 2 | Consecutive checks for recovery, 1–20 |
 | failures | 2 | Consecutive failed checks or upstream errors that remove a ready exit, 1–20. A stopped worker is removed at once |
-| hold | 10 | Priority failback delay, 0–3600 |
+| slow | 0 | Probe latency in milliseconds above which a ready exit is degraded, up to 60000. 0 is off |
+| degraded | false | Treat degraded exits as failed: failover moves off them and the warm pool replaces them |
+| warm | 0 | Most exits kept running at once, up to 128. 0 keeps every exit warm |
 | total / limit | 4096 / 1024 | Gateway and per-exit connections, up to 1 million total |
 | budget | 4 | Combined upstream setup budget, 1–120. Each attempt gets half |
 | idle | 300 | Inactivity sampling interval, 1–86400. Streams can last up to two intervals without traffic |

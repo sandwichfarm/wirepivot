@@ -28,10 +28,14 @@ pub fn now() -> u64 {
 pub enum Health {
     Warming,
     Ready,
+    // Ready, but a probe failed within the failure limit or responses are slow.
+    Degraded,
     Down,
     Recovering,
     Draining,
     Disabled,
+    // Not running. A cold exit starts when the warm pool needs a replacement.
+    Cold,
 }
 #[derive(Serialize, Clone)]
 pub struct Worker {
@@ -43,8 +47,12 @@ pub struct Worker {
     pub ms: Option<u64>,
     pub checks: u64,
     pub history: VecDeque<(u64, bool)>,
+    pub warm: bool,
     #[serde(skip)]
     pub last: Option<Instant>,
+    // When this exit last went cold after failing. It is warmed again after the others.
+    #[serde(skip)]
+    pub cooled: Option<Instant>,
     #[serde(skip)]
     pub since: Option<Instant>,
     #[serde(skip)]
@@ -68,7 +76,9 @@ impl Worker {
             ms: None,
             checks: 0,
             history: VecDeque::new(),
+            warm: false,
             last: None,
+            cooled: None,
             since: None,
             generation: 0,
             draining: false,
@@ -90,7 +100,8 @@ pub struct Pool {
     pub started: Instant,
     order: Vec<usize>,
     pub last: Option<usize>,
-    pub until: Option<Instant>,
+    // Failover's active exit. Retries and overflow do not move it, only a failure.
+    pub current: Option<usize>,
 }
 impl Pool {
     pub fn new(policy: Policy, workers: Vec<Worker>) -> Self {
@@ -104,7 +115,7 @@ impl Pool {
             started: Instant::now(),
             order: vec![],
             last: None,
-            until: None,
+            current: None,
         };
         pool.install(policy);
         pool
@@ -126,36 +137,51 @@ impl Pool {
             "Configuration",
             format!("Revision {} applied", p.revision),
         );
+        if self.policy.policy != p.policy {
+            self.current = None
+        }
         self.policy = p;
-        self.until = None;
-        self.last = None;
+        self.rebalance();
     }
     pub fn find(&self, backend: &Arc<Backend>) -> Option<usize> {
         self.workers
             .iter()
             .position(|w| w.backend.as_ref().is_some_and(|b| Arc::ptr_eq(b, backend)))
     }
-    // Replace the exit list while keeping sessions, counters and the current
-    // random-time choice for exits that survive the edit.
+    // Replace the exit list while keeping sessions, counters and the active
+    // failover exit for exits that survive the edit.
     pub fn reconfigure(&mut self, workers: Vec<Worker>, policy: Policy) {
-        let (last, until) = (
-            self.last.and_then(|i| self.workers[i].backend.clone()),
-            self.until,
-        );
+        let backend = |i: Option<usize>| i.and_then(|i| self.workers[i].backend.clone());
+        let (last, current) = (backend(self.last), backend(self.current));
         self.workers = workers;
+        (self.last, self.current) = (None, None);
         self.install(policy);
         self.last = last.and_then(|b| self.find(&b));
-        self.until = self.last.and(until);
+        self.current = current.and_then(|b| self.find(&b));
     }
     pub fn state(&self, i: usize) -> Health {
         let w = &self.workers[i];
         if self.policy.disabled.contains(&w.id) {
             return Health::Disabled;
         }
+        if !w.warm {
+            return Health::Cold;
+        }
         if w.draining {
             return Health::Draining;
         }
         self.health(i)
+    }
+    pub fn routable(&self, i: usize) -> bool {
+        matches!(self.state(i), Health::Ready | Health::Degraded)
+    }
+    // Down, or degraded when degraded exits count as failed.
+    fn failed(&self, i: usize) -> bool {
+        match self.state(i) {
+            Health::Down => true,
+            Health::Degraded => self.policy.tuning.degraded,
+            _ => false,
+        }
     }
     pub fn health(&self, i: usize) -> Health {
         let w = &self.workers[i];
@@ -164,32 +190,30 @@ impl Pool {
         {
             return Health::Down;
         }
+        let slow = self.policy.tuning.slow;
         if w.since.is_some() {
-            Health::Ready
+            if w.failures > 0 || slow > 0 && w.ms.is_some_and(|ms| ms > slow) {
+                Health::Degraded
+            } else {
+                Health::Ready
+            }
         } else if w.checks > 0 {
             Health::Recovering
-        } else if w.history.is_empty() {
+        } else if w.last.is_none() {
             Health::Warming
         } else {
             Health::Down
         }
     }
     pub fn available(&self) -> bool {
-        self.order.iter().any(|i| self.state(*i) == Health::Ready)
+        self.order.iter().any(|&i| self.routable(i))
     }
     pub fn drain(&mut self, i: usize, value: bool) -> Result<()> {
         ensure!(
-            !value
-                || self
-                    .order
-                    .iter()
-                    .any(|&j| j != i && self.state(j) == Health::Ready),
+            !value || self.order.iter().any(|&j| j != i && self.routable(j)),
             "cannot drain last ready exit"
         );
         self.workers[i].draining = value;
-        if value && self.last == Some(i) {
-            self.until = None
-        }
         self.event(
             Some(i),
             "Routing",
@@ -236,9 +260,6 @@ impl Pool {
             if hard || w.since.is_none() || u64::from(w.failures) >= limit {
                 w.since = None;
                 w.generation += 1;
-                if self.last == Some(i) {
-                    self.until = None
-                }
             } else {
                 let id = &w.id;
                 note(format_args!(
@@ -249,20 +270,138 @@ impl Pool {
         }
         let after = self.state(i);
         if before != after {
-            self.event(Some(i), "Health", format!("{after:?} · {reason}"))
+            self.event(Some(i), "Health", format!("{after:?} · {reason}"));
+            self.rebalance()
+        }
+    }
+    fn heat(&mut self, i: usize, warm: bool) {
+        let w = &mut self.workers[i];
+        w.warm = warm;
+        // A cold exit has no evidence. It warms up from scratch.
+        if !warm {
+            (w.last, w.since, w.checks, w.failures, w.ms) = (None, None, 0, 0, None);
+            w.generation += 1;
+        }
+    }
+    // Keep up to `warm` usable exits running. A failed warm exit is replaced by the
+    // next cold one and goes cold itself once enough replacements are ready.
+    pub fn rebalance(&mut self) {
+        self.balance();
+        // Backends start warm. Tell each one where it stands, including new ones.
+        for w in &self.workers {
+            w.backend.iter().for_each(|b| b.heat(w.warm))
+        }
+    }
+    fn balance(&mut self) {
+        let limit = self.policy.tuning.warm as usize;
+        if limit == 0 {
+            for i in 0..self.workers.len() {
+                if !self.workers[i].warm {
+                    self.heat(i, true)
+                }
+            }
+            return;
+        }
+        let enabled: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|&i| !self.policy.disabled.contains(&self.workers[i].id))
+            .collect();
+        for i in 0..self.workers.len() {
+            if self.workers[i].warm && !enabled.contains(&i) {
+                self.heat(i, false)
+            }
+        }
+        let good = |p: &Self| {
+            enabled
+                .iter()
+                .filter(|&&i| p.workers[i].warm && !p.failed(i))
+                .count()
+        };
+        let mut cold: Vec<usize> = enabled
+            .iter()
+            .copied()
+            .filter(|&i| !self.workers[i].warm)
+            .collect();
+        // Never-failed exits first, in priority order, then the longest-cooled ones.
+        cold.sort_by_key(|&i| self.workers[i].cooled);
+        let mut cold = cold.into_iter();
+        let mut started = vec![];
+        while good(self) < limit {
+            let Some(i) = cold.next() else { break };
+            self.heat(i, true);
+            started.push(i);
+        }
+        let ready = enabled
+            .iter()
+            .filter(|&&i| self.routable(i) && !self.failed(i))
+            .count();
+        let failed: Vec<usize> = enabled
+            .iter()
+            .copied()
+            .filter(|&i| self.workers[i].warm && self.failed(i))
+            .collect();
+        if ready >= limit {
+            for i in failed {
+                self.heat(i, false);
+                self.workers[i].cooled = Some(Instant::now());
+                self.event(Some(i), "Routing", "Cold · replaced".to_owned());
+            }
+        }
+        // Too many after a recovery or a lower limit: cool the lowest priority,
+        // starting with exits that are not serving yet.
+        while good(self) > limit {
+            let extra = |serving: bool| {
+                enabled.iter().rev().copied().find(|&i| {
+                    self.workers[i].warm && !self.failed(i) && self.routable(i) == serving
+                })
+            };
+            let i = extra(false).or_else(|| extra(true)).unwrap();
+            self.heat(i, false);
+        }
+        for i in started {
+            self.event(
+                Some(i),
+                "Routing",
+                "Warming · joining the warm pool".to_owned(),
+            );
         }
     }
     // No network or filesystem operations are allowed in selection.
     fn choose(&mut self, skip: Option<usize>) -> Option<usize> {
-        let t = &self.policy.tuning;
-        if self.active >= t.total {
+        if self.active >= self.policy.tuning.total {
             return None;
         }
-        let eligible = |i: usize| {
-            Some(i) != skip && self.state(i) == Health::Ready && self.workers[i].count < t.limit
+        // Prefer healthy exits. Degraded ones are a fallback when they count as failed.
+        let strict = self.policy.tuning.degraded;
+        let (next, strict) = match self.pick(skip, strict) {
+            Some(i) => (i, strict),
+            None => (self.pick(skip, false)?, false),
         };
-        let first = || self.order.iter().copied().find(|&i| eligible(i));
-        let next = match self.policy.policy {
+        if self.policy.policy == Mode::Failover
+            && !self.current.is_some_and(|i| self.keeps(i, strict))
+        {
+            self.current = Some(next);
+            let reason = "Active for failover".to_owned();
+            self.event(Some(next), "Routing", reason);
+        }
+        self.last = Some(next);
+        Some(next)
+    }
+    // Whether an exit is healthy enough to stay failover's active exit.
+    fn keeps(&self, i: usize, strict: bool) -> bool {
+        self.routable(i) && !(strict && self.failed(i))
+    }
+    fn pick(&self, skip: Option<usize>, strict: bool) -> Option<usize> {
+        let limit = self.policy.tuning.limit;
+        let eligible = |i: usize| {
+            Some(i) != skip
+                && self.routable(i)
+                && !(strict && self.failed(i))
+                && self.workers[i].count < limit
+        };
+        match self.policy.policy {
             Mode::RoundRobin => {
                 let pos = self
                     .order
@@ -275,25 +414,14 @@ impl Pool {
                     .skip(pos)
                     .take(self.order.len())
                     .copied()
-                    .find(|&i| eligible(i))?
+                    .find(|&i| eligible(i))
             }
-            Mode::Failover => {
-                let current = self.last.filter(|&i| eligible(i));
-                self.order.iter().copied().find(|&i| {
-                    eligible(i)
-                        && (current.is_none()
-                            || current == Some(i)
-                            || self.workers[i].since.unwrap().elapsed()
-                                >= Duration::from_secs(t.hold))
-                })?
-            }
-            Mode::Random | Mode::RandomTime => {
-                if self.policy.policy == Mode::RandomTime
-                    && self.until.is_some_and(|v| v > Instant::now())
-                    && let Some(i) = self.last.filter(|&i| self.state(i) == Health::Ready)
-                {
-                    return if eligible(i) { Some(i) } else { first() };
-                }
+            // Stay on the active exit until it fails. Never move back on our own.
+            Mode::Failover => self
+                .current
+                .filter(|&i| eligible(i))
+                .or_else(|| self.order.iter().copied().find(|&i| eligible(i))),
+            Mode::Random => {
                 let mut rng = rand::rng();
                 let mut selected = None;
                 let mut n = 0;
@@ -305,22 +433,22 @@ impl Pool {
                         }
                     }
                 }
-                let i = selected.or_else(first)?;
-                if self.policy.policy == Mode::RandomTime {
-                    self.until =
-                        Some(Instant::now() + Duration::from_secs(rng.random_range(t.min..=t.max)))
-                }
-                i
+                selected.or_else(|| self.last.filter(|&i| eligible(i)))
             }
-        };
-        self.last = Some(next);
-        Some(next)
+        }
+    }
+    // How long a new session may live before it is closed so the client reconnects.
+    pub fn lifetime(&self) -> Option<Duration> {
+        let t = &self.policy.tuning;
+        (self.policy.policy == Mode::Random && t.schedule)
+            .then(|| Duration::from_secs(rand::rng().random_range(t.min..=t.max)))
     }
 }
 pub struct Lease {
     pub index: usize,
     pub generation: u64,
     pub backend: Option<Arc<Backend>>,
+    pub lifetime: Option<Duration>,
     pool: Shared,
 }
 impl Lease {
@@ -328,6 +456,7 @@ impl Lease {
         let mut p = pool.lock().unwrap();
         let index = p.choose(skip)?;
         p.active += 1;
+        let lifetime = p.lifetime();
         let w = &mut p.workers[index];
         w.count += 1;
         let backend = w.backend.clone();
@@ -336,6 +465,7 @@ impl Lease {
             index,
             generation: w.generation,
             backend,
+            lifetime,
             pool: pool.clone(),
         })
     }

@@ -75,7 +75,16 @@ impl Gateway {
                     self.traffic
                         .fetch_add(req.pending.len() as u64, Ordering::Relaxed);
                     let idle = Duration::from_secs(idle);
-                    return relay(client, upstream, idle, &self.traffic, exit.cut()).await;
+                    // A scheduled session ends after its lifetime so the client reconnects elsewhere.
+                    let lifetime = lease.lifetime;
+                    let cut = exit.cut();
+                    let end = async move {
+                        match lifetime {
+                            Some(d) => tokio::select! {_=cut=>(),_=tokio::time::sleep(d)=>()},
+                            None => cut.await,
+                        }
+                    };
+                    return relay(client, upstream, idle, &self.traffic, end).await;
                 }
                 Ok(Err(_)) => {
                     // The exit may have been replaced while this attempt was in flight.

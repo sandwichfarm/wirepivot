@@ -204,7 +204,7 @@ try {
   data.exits[0].state = data.exits[0].health = "Recovering";
   for (const exit of data.exits.slice(1)) exit.state = exit.health = "Ready";
   await click("Check all exits");
-  await visible("1 of 4 exits unavailable");
+  await visible("1 of 4 warm exits need attention");
   assert.equal(lastChange.id, null);
   await click("Inspect");
   await visible("recovery checks");
@@ -229,34 +229,52 @@ try {
   await page.getByRole("switch").first().click();
   await visible("Enable at least one");
   await click("Discard");
-  const policy = (i) => page.locator(".choices button").nth(i).click();
-  await policy(3);
-  await fill(0, 200);
-  await visible("minimum duration exceeds");
+  const policy = (i) => page.locator(".choices > button").nth(i).click();
+  const range = async (min, max) => {
+    await page.getByLabel("Shortest", { exact: true }).fill(min);
+    await page.getByLabel("Longest", { exact: true }).fill(max);
+  };
   await policy(1);
+  await page.getByRole("switch", { name: "Rotate on a schedule" }).click();
+  await range("2h", "1h");
+  await visible("shortest time exceeds");
+  await range("", "1h");
+  await visible("Enter durations such as");
+  await range("soon", "1h");
+  await visible("Enter durations such as");
+  await range("1m", "8d");
+  await visible("within 7 days");
+  await range("90", "1h30m");
+  await policy(2);
+  await page.getByRole("switch", { name: "Also switch when degraded" }).click();
   data.policy.revision++;
   await page.clock.fastForward(5100);
   await visible("Configuration changed elsewhere");
   await click("Discard");
   await page.clock.fastForward(5100);
   await visible("Revision 43");
-  await policy(3);
-  await fill(0, "");
-  await visible("positive whole");
-  await fill(0, 20);
+  await policy(1);
+  await page.getByRole("switch", { name: "Rotate on a schedule" }).click();
+  await range("10m", "1d1h1m5s");
   await click("Move fra-02 up");
-  await page.getByRole("switch").last().click();
+  await page.getByRole("switch", { name: "Enable lon-04" }).click();
+  await click("Warm pool");
+  await page.getByLabel("Max warm exits").fill("2");
+  await page.getByRole("switch", { name: "Replace degraded exits" }).click();
+  await visible("Cold standby");
   await click("Health & limits");
   await fill(0, 0);
   await visible("positive whole");
   await fill(0, 1);
   await visible("probe timeout must be shorter");
   await fill(0, 6);
+  await fill(4, 800);
   await fill(5, 100);
   await visible("per-exit limit exceeds");
   await fill(5, 4000);
   await click("Review changes");
   await visible("Validation passed");
+  await visible("Treat degraded exits as failed");
   nextError = 422;
   await click("Apply revision 44");
   await visible("outside the allowed range");
@@ -264,10 +282,83 @@ try {
   await visible("Revision 44 applied");
   assert.deepEqual(data.policy.disabled, ["lon-04"]);
   assert.equal(data.policy.order[0], "fra-02");
+  assert.equal(data.policy.policy, "random");
+  assert.deepEqual(
+    [data.policy.tuning.min, data.policy.tuning.max, data.policy.tuning.warm],
+    [600, 90065, 2],
+  );
+  await visible("Reconnects each connection after 10m–1d1h1m5s");
   await click("Review rollback");
   await click("Apply revision 45");
   await visible("Revision 45 applied");
   assert.equal(data.policy.policy, "round_robin");
+  // Long lists: cold exits fold on the overview, and order gets filters and jumps.
+  const saved = JSON.parse(JSON.stringify(data));
+  const cities = ["Oslo", "Paris", "Rome", "Riga", "Kyiv", "Bern", "Lima"];
+  data.exits.push(
+    ...cities.map((city, k) => ({
+      state: k ? "Cold" : "Degraded",
+      health: k ? "Warming" : "Degraded",
+      worker: {
+        ...data.exits[0].worker,
+        id: city.toLowerCase() + "-01",
+        city,
+        count: 0,
+        ms: null,
+        history: [],
+      },
+    })),
+  );
+  data.policy.order = data.exits.map((e) => e.worker.id);
+  data.policy.tuning.warm = 5;
+  data.policy.revision++;
+  await page.clock.fastForward(5100);
+  await visible("6 cold exits");
+  await visible("Next to start: paris-01, rome-01, riga-01");
+  await page.locator(".coldsum").click();
+  await visible("lima-01");
+  await visible("Hide cold exits");
+  await page.locator(".coldsum").click();
+  await page.getByText("oslo-01").click();
+  await visible("A recent probe failed or responses are slow");
+  data.policy.tuning.degraded = true;
+  data.policy.revision++;
+  await page.clock.fastForward(5100);
+  await visible("when no healthy exit is left");
+  await page.locator(".side").nth(6).click();
+  await visible("Cold standby");
+  await click("Configuration");
+  await visible("11 exits · 5 warm");
+  await click("Cold 6");
+  await visible("paris-01");
+  await click("Off 0");
+  await visible("No exits match.");
+  await click("Warm 5");
+  await click("All 11");
+  await page.getByLabel("Filter exits").fill("RIGA");
+  await visible("riga-01");
+  await page.getByLabel("Filter exits").fill("");
+  const position = (id) =>
+    page.getByRole("button", { name: "Position of " + id });
+  await position("lima-01").click();
+  await page.keyboard.type("1");
+  await page.keyboard.press("Enter");
+  await click("Move rome-01 to top");
+  await click("Move ams-01 to bottom");
+  await position("paris-01").click();
+  await page.keyboard.type("x");
+  await page.keyboard.press("Enter");
+  await position("paris-01").click();
+  await page.keyboard.press("Escape");
+  await position("paris-01").click();
+  await page.getByLabel("Filter exits").click();
+  await click("Review changes");
+  await visible("rome-01 → lima-01");
+  await click("Discard");
+  Object.assign(data, saved);
+  data.policy.revision = 48;
+  await page.clock.fastForward(5100);
+  await visible("Revision 48");
   for (const status of [200, 403]) {
     delay = true;
     const pending = page.waitForRequest("**/api/status");

@@ -40,6 +40,8 @@ pub struct Backend {
     secret: Option<NamedTempFile>,
     phase: watch::Sender<u8>,
     sessions: watch::Sender<u64>,
+    // Cold backends run no worker and send no probes. The pool sets this.
+    warm: watch::Sender<bool>,
 }
 pub struct Runtime {
     pub urls: Vec<Uri>,
@@ -73,6 +75,7 @@ impl Backend {
             secret: None,
             phase: watch::Sender::new(0),
             sessions: watch::Sender::new(0),
+            warm: watch::Sender::new(true),
         };
         if let Some(path) = &exit.wg_config {
             let secret = format!("{:032x}", rand::random::<u128>());
@@ -125,6 +128,10 @@ impl Backend {
         let me = self.clone();
         async move { me.until(CUT).await }
     }
+    pub fn heat(&self, warm: bool) {
+        self.warm
+            .send_if_modified(|w| std::mem::replace(w, warm) != warm);
+    }
     pub fn retire(&self) {
         self.phase.send_modify(|p| *p = (*p).max(RETIRING))
     }
@@ -148,16 +155,33 @@ impl Backend {
             previous.stopped().await
         }
         let mut tasks = JoinSet::new();
-        if *self.phase.borrow() < RETIRING {
+        let mut warm = self.warm.subscribe();
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.until(RETIRING) => break,
+                _ = warm.wait_for(|w| *w) => (),
+            }
             if self.managed() {
                 tasks.spawn(self.clone().supervise(pool.clone()));
             }
             let (urls, tls) = (runtime.urls.clone(), runtime.tls.clone());
-            tasks.spawn(self.clone().monitor(pool, urls, tls));
-        }
-        tokio::select! {
-            _ = self.until(RETIRING) => (),
-            Some(_) = tasks.join_next() => failed.notify_one(),
+            tasks.spawn(self.clone().monitor(pool.clone(), urls, tls));
+            tokio::select! {
+                _ = warm.wait_for(|w| !*w) => (),
+                _ = self.until(RETIRING) => break,
+                Some(_) = tasks.join_next() => {
+                    failed.notify_one();
+                    break;
+                }
+            }
+            // Going cold: let open sessions finish within the drain window first.
+            let mut sessions = self.sessions.subscribe();
+            tokio::select! {
+                _ = timeout(runtime.drain, sessions.wait_for(|n| *n == 0)) => (),
+                _ = self.until(RETIRING) => break,
+            }
+            tasks.shutdown().await;
         }
         self.until(RETIRING).await;
         let mut sessions = self.sessions.subscribe();
@@ -240,9 +264,11 @@ impl Backend {
         Ok(())
     }
     pub async fn monitor(self: Arc<Self>, pool: Shared, urls: Vec<Uri>, tls: TlsConnector) {
-        // A managed worker reports when its SOCKS port is open.
+        // A managed worker reports when its SOCKS port is open. A permit stored while
+        // the exit was cold must not skip that wait, so check the port as well.
         if self.managed() {
-            self.wake.notified().await
+            self.wake.notified().await;
+            let _ = timeout(Duration::from_secs(10), self.listening()).await;
         }
         loop {
             let (generation, t) = {
