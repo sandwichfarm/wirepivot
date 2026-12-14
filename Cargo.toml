@@ -7,6 +7,7 @@ description = "SOCKS5 and HTTP CONNECT gateway for a pool of warm wireproxy exit
 
 [dependencies]
 anyhow = "1"
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 httparse = "1"

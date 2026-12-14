@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onUnmounted } from "vue";
 import Suggest from "./Suggest.vue";
+import Mullvad from "./Mullvad.vue";
 import {
   readProfile,
   guess,
@@ -47,6 +48,7 @@ import {
   Upload,
   X,
   FileWarning,
+  Globe,
 } from "lucide-vue-next";
 const page = ref("Overview");
 const tabs = [
@@ -142,8 +144,16 @@ const selected = ref(0),
   range = ref("1h");
 const exits = computed(() =>
   snapshot.value.exits.map(
-    ({ worker, state, health, web_socks, has_credentials }) => ({
+    ({
+      worker,
+      state,
+      health,
+      web_socks,
       has_credentials,
+      mullvad_device,
+    }) => ({
+      has_credentials,
+      mullvad_device,
       web_socks,
       ...worker,
       health,
@@ -436,9 +446,24 @@ async function confirmImport() {
           " exits. They route once health checks pass.";
   }
 }
+// Mullvad relays. The dialog keeps the account number and forgets it on close.
+const browsing = ref(false);
+async function added({ count, first, device }) {
+  browsing.value = false;
+  await sync();
+  selected.value = exits.value.findIndex((e) => e.id === first);
+  notice.value =
+    "Added " +
+    count +
+    (count === 1 ? " Mullvad exit" : " Mullvad exits") +
+    (device ? " with the new device " + device : "") +
+    ". New exits route once health checks pass.";
+}
 // Escape closes the dialog wherever focus is, unless a list consumed it.
 function escape(event) {
-  if (event.key === "Escape") importing.value = null;
+  if (event.key !== "Escape") return;
+  importing.value = null;
+  browsing.value = false;
 }
 window.addEventListener("keydown", escape);
 onUnmounted(() => window.removeEventListener("keydown", escape));
@@ -481,6 +506,7 @@ function signOut() {
   endpointDraft.value = null;
   editor.value = null;
   importing.value = placing.value = null;
+  browsing.value = false;
   epoch++;
   clearInterval(timer);
   snapshot.value = null;
@@ -583,6 +609,7 @@ function go(name) {
   endpointDraft.value = null;
   editor.value = null;
   importing.value = placing.value = null;
+  browsing.value = false;
   error.value = "";
   page.value = name;
   notice.value = "";
@@ -972,6 +999,15 @@ async function copy() {
           </div>
         </form>
       </div>
+      <Mullvad
+        v-if="browsing"
+        :token="token"
+        :revision="rev"
+        :exits="exits"
+        :room="128 - exits.length"
+        @close="browsing = false"
+        @imported="added"
+      />
       <div class="alert error" v-if="error && !importing" role="alert">
         {{ error }}
       </div>
@@ -1048,6 +1084,20 @@ async function copy() {
           @click="picker.click()"
         >
           <Upload /> Import profiles
+        </button>
+        <button
+          v-if="
+            page === 'Exits' &&
+            snapshot.mullvad &&
+            snapshot.web_exits &&
+            snapshot.wireproxy &&
+            exits.length &&
+            !editor
+          "
+          :disabled="checking || !canImport"
+          @click="browsing = true"
+        >
+          <Globe /> Browse Mullvad
         </button>
         <button
           v-if="
@@ -1195,6 +1245,13 @@ async function copy() {
             @click="picker.click()"
           >
             <Upload /> Import profiles
+          </button>
+          <button
+            v-if="snapshot.wireproxy && snapshot.mullvad"
+            :disabled="checking || !canImport"
+            @click="browsing = true"
+          >
+            <Globe /> Browse Mullvad
           </button>
         </div>
         <p v-if="snapshot.wireproxy" class="drop-note">

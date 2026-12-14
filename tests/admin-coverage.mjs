@@ -6,7 +6,9 @@ import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import { data } from "./fixture.mjs";
 import { zip, profile } from "./zip.mjs";
+import { relays } from "./relays.mjs";
 
+data.mullvad = true;
 // Probe bins ignore stale results and preserve failures in a mixed minute.
 data.exits[1].worker.history.push(
   [data.now - 7200, true],
@@ -30,7 +32,9 @@ await build({
         if (id === resolve("admin/main.js"))
           return instrument.instrumentSync(code, "main.js");
         if (
-          ["Console.vue", "Suggest.vue"].some((f) => id === resolve("admin", f))
+          ["Console.vue", "Suggest.vue", "Mullvad.vue"].some(
+            (f) => id === resolve("admin", f),
+          )
         )
           return code.replace(
             /<script( setup)?>([\s\S]*?)<\/script>/,
@@ -83,6 +87,15 @@ const conf = (name, options) => ({
   buffer: Buffer.from(profile(options)),
 });
 let nextError, delay, response;
+// Enough relays to overflow the pool.
+const mullvadRelays = [
+  ...relays,
+  ...Array.from({ length: 125 }, (_, i) => ({
+    ...relays[9],
+    hostname: "us-nyc-wg-" + (400 + i),
+  })),
+];
+let account, lastMullvad, mvError;
 let lastChange;
 await page.route("**/*", async (route) => {
   const request = route.request();
@@ -102,6 +115,35 @@ await page.route("**/*", async (route) => {
     const status = nextError;
     nextError = null;
     return route.fulfill({ status });
+  }
+  // Status polls must not take an error meant for a Mullvad call.
+  if (mvError && path.startsWith("/api/mullvad/")) {
+    const status = mvError;
+    mvError = null;
+    return route.fulfill({ status });
+  }
+  if (path === "/api/mullvad/relays")
+    return route.fulfill({ json: mullvadRelays });
+  if (path === "/api/mullvad/account") {
+    lastMullvad = request.postDataJSON();
+    return route.fulfill({ json: account });
+  }
+  if (path === "/api/mullvad/import") {
+    const body = (lastMullvad = request.postDataJSON());
+    assert.equal(body.revision, data.policy.revision);
+    for (const x of body.exits)
+      data.exits.push({
+        worker: { ...x, managed: true, count: 0, ms: 0, history: [] },
+        state: "Warming",
+        health: "Warming",
+        web_socks: "127.0.0.1:" + (12000 + data.exits.length),
+        mullvad_device: body.from || body.exits[0].id,
+      });
+    data.policy.order = data.exits.map((e) => e.worker.id);
+    data.policy.revision++;
+    return route.fulfill({
+      json: { ok: true, device: body.account ? "Calm Koala" : null },
+    });
   }
   if (path === "/api/change") {
     lastChange = request.postDataJSON();
@@ -686,6 +728,165 @@ try {
   assert.equal(await dialog.count(), 0);
   await choose("Import profiles", [conf("again.conf", { key: "k7" })]);
   await page.getByRole("button", { name: "Cancel" }).click();
+  // Mullvad: browse relays, select with mouse and keyboard, and add exits.
+  const mv = page.getByRole("dialog");
+  const showing = (text) => mv.getByText(text).waitFor();
+  const row = (host) => mv.getByRole("row").filter({ hasText: host });
+  const add = (n) =>
+    mv.getByRole("button", { name: n === 1 ? "Add 1 exit" : `Add ${n} exits` });
+  mvError = 502;
+  await click("Browse Mullvad");
+  await visible("Mullvad could not be reached");
+  await mv.getByRole("button", { name: "Try again" }).click();
+  await showing("Showing 134 of 135");
+  assert.equal(await mv.getByLabel("Exit whose key to reuse").count(), 0);
+  // Filters
+  await mv.getByLabel("Search relays").fill("zurich");
+  await showing("Showing 1 of 135");
+  await mv.getByLabel("Search relays").fill("");
+  await mv.getByLabel("Country", { exact: true }).fill("Swed");
+  await page.keyboard.press("Enter");
+  await showing("Showing 3 of 135");
+  await mv.getByLabel("City", { exact: true }).fill("Stock");
+  await page.keyboard.press("Enter");
+  await mv.getByLabel("Provider").selectOption("31173");
+  await showing("Showing 2 of 135");
+  await mv.getByRole("button", { name: "Rented" }).click();
+  await showing("No relays match these filters.");
+  await page.keyboard.press("Tab");
+  await mv.getByRole("grid").press("ArrowDown");
+  await mv.getByRole("button", { name: "Reset filters" }).last().click();
+  for (const name of ["DAITA", "10 Gbps+", "Hide added"])
+    await mv.getByLabel(name).check();
+  await showing("Showing 2 of 135");
+  await mv.getByRole("button", { name: "Reset filters" }).click();
+  await mv.getByRole("button", { name: "Mullvad-owned" }).click();
+  await mv.getByRole("button", { name: "All", exact: true }).click();
+  await mv.getByLabel("Online only").uncheck();
+  // An offline relay cannot be chosen.
+  await row("se-mma-wg-111").click({ force: true });
+  await showing("0 selected");
+  await mv.getByLabel("Online only").check();
+  // Mouse: click, Shift-click for a range, and the header checkbox.
+  await row("de-ber-wg-001").click();
+  await row("nl-ams-wg-002").click({ modifiers: ["Shift"] });
+  await showing("4 selected");
+  await row("de-fra-wg-001").click();
+  await row("de-ber-wg-001").click({ modifiers: ["Shift"] });
+  await showing("2 selected");
+  await mv.getByLabel("Select every relay shown").check();
+  await showing("134 selected");
+  await mv.getByLabel("Select every relay shown").uncheck();
+  await showing("0 selected");
+  await mv.getByRole("button", { name: "Select all shown" }).click();
+  await mv.getByRole("button", { name: "Clear" }).click();
+  await mv.getByRole("button", { name: "One per city" }).click();
+  await showing("7 selected");
+  await mv.getByRole("button", { name: "Invert" }).click();
+  await showing("127 selected");
+  await visible("The pool has room for");
+  await mv.getByRole("button", { name: "Clear" }).click();
+  // Keyboard: arrows move, Space toggles, Shift extends, Ctrl or Cmd+A.
+  const grid = mv.getByRole("grid");
+  await grid.focus();
+  for (const key of ["Space", "ArrowDown", "Shift+ArrowDown", "ArrowUp"])
+    await grid.press(key);
+  await showing("3 selected");
+  await grid.press("Shift+ArrowDown");
+  await grid.press("Shift+Space");
+  await showing("2 selected");
+  for (const key of ["Control+a", "x", "a"]) await grid.press(key);
+  await showing("134 selected");
+  await mv.getByRole("button", { name: "Clear" }).click();
+  await grid.press("Meta+a");
+  await showing("134 selected");
+  await mv.getByLabel("Search relays").fill("stockholm");
+  await showing("(132 more hidden by filters)");
+  await mv.getByLabel("Selected only").check();
+  await mv.getByLabel("Selected only").uncheck();
+  await mv.getByRole("button", { name: "Clear" }).click();
+  await mv.getByLabel("Search relays").fill("");
+  // Sorting
+  await mv.getByRole("button", { name: "Relay" }).click();
+  await mv.getByRole("button", { name: "Relay" }).click();
+  assert.equal(
+    await mv.locator(".relay:not(.head) code").first().innerText(),
+    "us-nyc-wg-524",
+  );
+  await mv.getByRole("button", { name: "Speed" }).click();
+  // Account: checked against Mullvad, kept only in this dialog.
+  await row("de-ber-wg-001").click();
+  await row("de-fra-wg-005").click();
+  assert.ok(await add(2).isDisabled());
+  const number = mv.getByLabel("Mullvad account number");
+  await number.fill("1234");
+  assert.ok(await mv.getByRole("button", { name: "Check" }).isDisabled());
+  await number.fill("1234 5678 9012 3456");
+  await mv.getByRole("button", { name: "Show account number" }).click();
+  await mv.getByRole("button", { name: "Hide account number" }).click();
+  mvError = 422;
+  await mv.getByRole("button", { name: "Check" }).click();
+  await showing("Mullvad does not recognise that account number.");
+  account = {
+    expiry: "2999-01-01T00:00:00+00:00",
+    max_devices: 5,
+    devices: ["a", "b", "c", "d", "e"],
+  };
+  await mv.getByRole("button", { name: "Check" }).click();
+  await showing("5 of 5 devices used");
+  assert.ok(await add(2).isDisabled());
+  assert.deepEqual(lastMullvad, { account: "1234567890123456" });
+  account = { ...account, devices: ["a"] };
+  await number.press("Enter");
+  await showing("1 of 5 devices used");
+  await number.fill("1234 5678 9012 345");
+  assert.equal(await mv.getByText("devices used").count(), 0);
+  // An incomplete number is not checked.
+  await number.press("Enter");
+  assert.equal(await mv.getByText("devices used").count(), 0);
+  await number.fill("1234 5678 9012 3456");
+  for (const status of [422, 500]) {
+    mvError = status;
+    await add(2).click();
+  }
+  await showing("Request failed. Check the gateway.");
+  await add(2).click();
+  await visible("Added 2 Mullvad exits with the new device Calm Koala.");
+  assert.equal(await mv.count(), 0);
+  assert.equal(lastMullvad.account, "1234567890123456");
+  assert.equal(lastMullvad.from, undefined);
+  // Nothing about the account is kept in the browser.
+  assert.deepEqual(
+    await page.evaluate(() => [
+      localStorage.length,
+      sessionStorage.length,
+      document.cookie,
+      location.href,
+      document.body.innerHTML.includes("1234"),
+    ]),
+    [0, 0, "", "http://127.0.0.1/", false],
+  );
+  // The new exits' key can be reused without an account number.
+  await click("Browse Mullvad");
+  await showing("Showing 134 of 135");
+  assert.equal(await number.inputValue(), "");
+  await row("de-ber-wg-001").click({ force: true });
+  await showing("0 selected");
+  await row("se-got-wg-101").click();
+  await add(1).click();
+  await visible("Added 1 Mullvad exit.");
+  assert.equal(lastMullvad.from, "de-fra-wg-005");
+  assert.equal(lastMullvad.account, undefined);
+  await click("Browse Mullvad");
+  await number.focus();
+  await mv.getByLabel("Exit whose key to reuse").focus();
+  await page.keyboard.press("Escape");
+  assert.equal(await mv.count(), 0);
+  await click("Browse Mullvad");
+  await mv.getByRole("button", { name: "Cancel" }).click();
+  await click("Browse Mullvad");
+  await mv.getByRole("button", { name: "Close" }).click();
+  assert.equal(await mv.count(), 0);
   // Only the exits page takes drops.
   await click("Overview");
   await dropFiles([["x.conf", "x"]], "dragover");
@@ -701,6 +902,7 @@ try {
   );
   assert.deepEqual(map.files().sort(), [
     "Console.vue",
+    "Mullvad.vue",
     "Suggest.vue",
     "main.js",
   ]);

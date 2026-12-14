@@ -94,7 +94,7 @@ jobs:
       - name: Build the console and cover it in a browser
         run: |
           npm ci
-          npx prettier --check admin/Console.vue admin/Suggest.vue admin/wg.js admin/ui.css tests
+          npx prettier --check admin/Console.vue admin/Suggest.vue admin/Mullvad.vue admin/wg.js admin/mullvad.js admin/ui.css tests
           npm run test:parser
           npm run admin
           git diff --exit-code --stat admin/dist

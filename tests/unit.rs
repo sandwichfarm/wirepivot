@@ -1254,3 +1254,68 @@ fn durations_and_older_settings() {
         assert!(c.validate().is_err(), "{bad}");
     }
 }
+
+#[test]
+fn mullvad_profiles_reuse_one_device_key() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use wirepivot::mullvad::*;
+    let (secret, public) = keypair();
+    let seed = STANDARD.decode(&secret).unwrap();
+    let derived =
+        aws_lc_rs::agreement::PrivateKey::from_private_key(&aws_lc_rs::agreement::X25519, &seed)
+            .unwrap()
+            .compute_public_key()
+            .unwrap();
+    assert_eq!(STANDARD.encode(derived.as_ref()), public);
+    assert_ne!(keypair().0, secret);
+    let device = Device {
+        key: secret.clone(),
+        address: "10.64.0.2/32,fc00:bbbb:bbbb:bb01::2/128".into(),
+    };
+    let peer = STANDARD.encode([7; 32]);
+    let text = device.profile(&peer, "192.0.2.7").unwrap();
+    assert!(text.contains("DNS = 10.64.0.1\n") && text.contains("Endpoint = 192.0.2.7:51820\n"));
+    assert!(device.profile("short", "192.0.2.7").is_err());
+    assert!(device.profile(&peer, "2001:db8::1").is_err());
+    let again = Device::from_profile(&text).unwrap();
+    assert_eq!((again.key, again.address), (secret, device.address));
+    // Only profiles that resolve through Mullvad's DNS count as Mullvad devices.
+    assert!(Device::from_profile(&text.replace("10.64.0.1", "10.88.0.1")).is_none());
+    assert!(Device::from_profile(&text.replace("Address", "# Address")).is_none());
+    assert!(Device::from_profile("[Peer]\nDNS = 10.64.0.1").is_none());
+    assert!(Device::from_profile(&text.replace("DNS", "MTU = 1280\nDNS")).is_some());
+}
+
+#[test]
+fn mullvad_inputs_are_checked() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use wirepivot::mullvad::*;
+    assert_eq!(number("1234567890123456"), Ok("1234567890123456"));
+    for bad in ["1234 5678 9012 3456", "123456789012345", "123456789012345a"] {
+        assert_eq!(number(bad), Err(StatusCode::BAD_REQUEST));
+    }
+    assert!(network("10.64.0.2/32", false) && network("fc00::2/128", true));
+    assert!(!network("fc00::2/128", false) && !network("10.64.0.2", false));
+    assert!(ensure_key("AAAA").is_err());
+    let good = json!({"type": "wireguard", "hostname": "se-sto-wg-001",
+        "pubkey": "ofyfRvMPB0PPIGGItNL+5tNdvTKXuWye5CfjPgPNvQ8=", "ipv4_addr_in": "192.0.2.1",
+        "active": true, "network_port_speed": 10});
+    let r = relay(&good).unwrap();
+    assert_eq!(
+        (r["active"].clone(), r["owned"].clone(), r["speed"].clone()),
+        (json!(true), json!(false), json!(10))
+    );
+    assert_eq!(r["provider"], "");
+    for (field, value) in [
+        ("type", json!("openvpn")),
+        ("hostname", json!("SE-STO")),
+        ("hostname", json!("x".repeat(49))),
+        ("pubkey", json!(null)),
+        ("ipv4_addr_in", json!("2001:db8::1")),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        assert!(relay(&bad).is_none(), "{field}");
+    }
+}
