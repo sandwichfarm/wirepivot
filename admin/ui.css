@@ -1476,7 +1476,8 @@ button.remove-exit {
   padding: 0;
   white-space: nowrap;
 }
-.badge.Cold {
+.badge.Cold,
+.badge.Drained {
   background: #eef2f7;
   color: #6b7f98;
 }

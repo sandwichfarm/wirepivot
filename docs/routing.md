@@ -12,7 +12,7 @@ Each strategy works through a pool's exits in a [selection](#exit-selection) ord
 
 With `schedule = true`, random closes each session after its own random lifetime between `min` and `max`. The client reconnects and gets a fresh draw, so long-lived sessions change exit too. Lifetimes are independent, so clients do not all reconnect at once. Without a schedule, an open stream keeps its exit until it ends. The older `random_time` setting, which shared one exit for a window, loads as random with the schedule off.
 
-Eligibility requires fresh health evidence, remaining capacity and an enabled warm exit that is not draining. A degraded exit is ready but failed a probe within the `failures` limit or answered slower than `slow` milliseconds. It keeps taking connections unless `degraded = true`, in which case healthy exits are preferred and degraded ones are a last resort. Distinct configs can share a public IP. Selection happens per gateway process.
+Eligibility requires fresh health evidence, remaining capacity and an enabled warm exit that is not drained. A degraded exit is ready but failed a probe within the `failures` limit or answered slower than `slow` milliseconds. It keeps taking connections unless `degraded = true`, in which case healthy exits are preferred and degraded ones are a last resort. Distinct configs can share a public IP. Selection happens per gateway process.
 
 ## Exit selection
 
@@ -31,7 +31,7 @@ Failover stays sticky under every selection. It only chooses again when the acti
 
 **Speed** tests each warm exit's download speed through its tunnel every `speed.every`, one exit at a time so tests do not share bandwidth. A test reads up to `speed.size` megabytes from `speed.url`, for at most 15 seconds after the headers. The result is averaged with the previous one. A failed test keeps the last result. Cold exits are not tested and keep their last result. Untested exits are weighted like the average of the tested ones and rank after them. With `floor` set, slower tested exits are used only when no other exit is usable. Tests use real bandwidth on each exit, so keep the interval long.
 
-The warm pool follows the selection too. Location diversity starts the cold exit that is apart from the exits still serving, and speed starts the fastest measured cold exits first.
+The warm pool follows the selection too. Location diversity starts the cold exit that is apart from the exits still serving, and speed starts the fastest measured cold exits first. With location diversity on, a warm exit that shares a place with another warm exit and has no open streams makes way for a cold exit apart from the rest. The cold exit starts first, and the idle one goes cold once the newcomer is ready, so the pool never shrinks and no stream is cut. Exits swap one at a time. A busy exit keeps its place until its last stream ends. Turning diversity on, or changing its level, therefore reshapes an existing warm pool within a few health checks.
 
 ## Warm pool
 

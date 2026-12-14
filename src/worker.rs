@@ -53,6 +53,8 @@ pub struct Backend {
     held: watch::Sender<bool>,
     // Cold backends run no worker and send no probes. The pool sets this.
     warm: watch::Sender<bool>,
+    // Counts the times this backend went cold. Sessions open then close.
+    cooled: watch::Sender<u64>,
 }
 pub struct Runtime {
     pub urls: Vec<Uri>,
@@ -92,6 +94,7 @@ impl Backend {
             sessions: watch::Sender::new(0),
             held: watch::Sender::new(false),
             warm: watch::Sender::new(true),
+            cooled: watch::Sender::new(0),
         };
         if let Some(path) = &exit.wg_config {
             let secret = format!("{:032x}", rand::random::<u128>());
@@ -139,10 +142,17 @@ impl Backend {
     async fn until(&self, phase: u8) {
         let _ = self.phase.subscribe().wait_for(|p| *p >= phase).await;
     }
-    // Resolves when the backend's sessions must close.
+    // Resolves when the backend's sessions must close: it stops, or it goes
+    // cold after the session started.
     pub fn cut(self: &Arc<Self>) -> impl Future<Output = ()> + use<> {
         let me = self.clone();
-        async move { me.until(CUT).await }
+        let mut cooled = self.cooled.subscribe();
+        async move {
+            tokio::select! {
+                _ = me.until(CUT) => (),
+                _ = cooled.changed() => (),
+            }
+        }
     }
     pub fn heat(&self, warm: bool) {
         self.warm
@@ -207,6 +217,8 @@ impl Backend {
                 _ = timeout(runtime.drain, sessions.wait_for(|n| *n == 0)) => (),
                 _ = self.until(RETIRING) => break,
             }
+            // Streams still open after the drain window close, as on removal.
+            self.cooled.send_modify(|n| *n += 1);
             tasks.shutdown().await;
         }
         self.until(RETIRING).await;
