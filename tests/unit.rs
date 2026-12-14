@@ -244,6 +244,11 @@ fn configuration() {
     assert_eq!(auth(f.path()).unwrap(), "alice:long-password");
     assert!(Settings::load(f.path()).is_err());
     assert!(networks(&["not-a-network".into()]).is_err());
+    // A single address needs no prefix length.
+    assert_eq!(
+        networks(&["10.0.0.5".into()]).unwrap()[0].to_string(),
+        "10.0.0.5/32"
+    );
     let mut wg = tempfile::NamedTempFile::new().unwrap();
     let simple = "\n[Interface]\nPrivateKey = test\nAddress = 10.1.0.1\nDNS = 10.0.0.1\n[Peer]\nAllowedIPs = 0.0.0.0/0";
     writeln!(wg, "{simple}").unwrap();
@@ -430,6 +435,17 @@ async fn relay_preserves_early_payload_and_half_close() {
     let socket = server.accept().await.unwrap().0;
     let gateway = tokio::spawn(async move {
         g.serve(socket).await.unwrap();
+        let seen = g.clients.list(&[]);
+        assert_eq!(
+            (
+                seen.len(),
+                seen[0].sessions,
+                seen[0].connections,
+                seen[0].bytes
+            ),
+            (1, 0, 1, 10)
+        );
+        assert_eq!(seen[0].route, "");
         g.traffic.into_inner()
     });
     c.write_all(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\nhello")
@@ -1660,6 +1676,7 @@ async fn new_exits_join_a_pool() {
         policy: policy.clone(),
         client_endpoint: String::new(),
         web_exits: vec![],
+        client_labels: vec![],
     };
     // A removed exit leaves its pool, and a new one joins the default route's pool.
     let (inv, plan) =
@@ -1790,6 +1807,116 @@ async fn blocked_destinations_are_refused() {
     c.read_to_string(&mut r).await.unwrap();
     assert!(r.starts_with("HTTP/1.1 403"));
     assert_eq!(p.lock().unwrap().hits, vec![1, 0]);
+    let seen = svc.clients.list(&[]);
+    assert_eq!((seen[0].blocked, seen[0].sessions), (1, 0));
+    assert_eq!(seen[0].route, "Bad");
+}
+
+#[test]
+fn clients_are_listed_active_first_with_their_labels() {
+    use std::net::IpAddr;
+    use wirepivot::clients::*;
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let c = Clients::default();
+    let gone = c.visit(ip("10.0.0.1"), String::new());
+    drop(gone);
+    // An IPv4-mapped address is the same client as the plain one.
+    let open = c.visit(ip("::ffff:10.0.0.2"), "Tor".into());
+    let labels = relabel(vec![], ip("10.0.0.2"), "laptop").unwrap();
+    let labels = relabel(labels, ip("10.0.0.9"), "phone").unwrap();
+    let list = c.list(&labels);
+    let row = |i: usize| (list[i].address, list[i].name.as_str(), list[i].sessions);
+    assert_eq!(row(0), (ip("10.0.0.2"), "laptop", 1));
+    assert_eq!(row(1), (ip("10.0.0.1"), "", 0));
+    // Labelled but not seen since the gateway started.
+    assert_eq!(row(2), (ip("10.0.0.9"), "phone", 0));
+    assert_eq!((list[2].connections, list[2].last), (0, 0));
+    drop(open);
+    // Renaming keeps one label per address, and an empty name removes it.
+    let labels = relabel(labels, ip("10.0.0.2"), "desk").unwrap();
+    assert_eq!(labels.len(), 2);
+    let labels = relabel(labels, ip("10.0.0.9"), "").unwrap();
+    assert_eq!(labels.len(), 1);
+    for bad in ["desk", " pad", "", &"x".repeat(33), "a\u{7}"] {
+        if !bad.is_empty() {
+            assert!(
+                relabel(labels.clone(), ip("10.0.0.3"), bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+    let many: Vec<_> = (0..MAX_LABELS)
+        .map(|i| Label {
+            address: IpAddr::from([10, 1, (i / 256) as u8, i as u8]),
+            name: format!("c{i}"),
+        })
+        .collect();
+    assert!(check(&many).is_ok());
+    assert!(relabel(many, ip("10.9.9.9"), "one more").is_err());
+    let mapped = Label {
+        address: ip("::ffff:10.0.0.2"),
+        name: "x".into(),
+    };
+    assert!(check(&[mapped]).is_err());
+}
+
+#[test]
+fn idle_clients_are_forgotten_beyond_the_limit() {
+    use std::net::IpAddr;
+    use wirepivot::clients::*;
+    let c = Clients::default();
+    let first = c.visit(IpAddr::from([10, 0, 0, 0]), String::new());
+    for i in 1..KEEP {
+        c.visit(
+            IpAddr::from([10, 0, (i / 256) as u8, i as u8]),
+            String::new(),
+        );
+    }
+    assert_eq!(c.list(&[]).len(), KEEP);
+    // A new client replaces an idle one. A client with an open session stays.
+    let _new = c.visit(IpAddr::from([10, 9, 0, 0]), String::new());
+    let list = c.list(&[]);
+    assert_eq!(list.len(), KEEP);
+    assert!(
+        list.iter()
+            .any(|l| l.address == IpAddr::from([10, 0, 0, 0]))
+    );
+    drop(first);
+}
+
+#[test]
+fn client_labels_are_saved_and_checked() {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let base = r#"{"revision":3,"policy":"round_robin","tuning":{},"order":["a"],"disabled":[]"#;
+    file.write_all(
+        format!(r#"{base},"client_labels":[{{"address":"10.0.0.2","name":"laptop"}}]}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    let saved = wirepivot::inventory::Saved::load(file.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.client_labels[0].name, "laptop");
+    let text = serde_json::to_string(&saved).unwrap();
+    assert!(text.contains("client_labels"));
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(
+        format!(r#"{base},"client_labels":[{{"address":"10.0.0.2","name":""}}]}}"#).as_bytes(),
+    )
+    .unwrap();
+    assert!(wirepivot::inventory::Saved::load(file.path()).is_err());
+    // Without labels the field is left out, so older releases still load the state.
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(format!("{base}}}").as_bytes()).unwrap();
+    let saved = wirepivot::inventory::Saved::load(file.path())
+        .unwrap()
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&saved)
+            .unwrap()
+            .contains("client_labels")
+    );
 }
 
 #[test]

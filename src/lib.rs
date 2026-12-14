@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod admin;
+pub mod clients;
 pub mod config;
 pub mod endpoint;
 pub mod gateway;

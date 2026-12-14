@@ -9,6 +9,8 @@ export default {
     label: String,
     max: { type: Number, default: 64 },
     lower: Boolean,
+    // Labels to show for some values, such as client names for addresses.
+    names: { type: Object, default: () => ({}) },
   },
   emits: ["update:modelValue"],
   setup(props, { emit }) {
@@ -48,8 +50,12 @@ export default {
 </script>
 <template>
   <div class="chips">
-    <code v-for="(v, i) in modelValue" :key="v"
-      >{{ v
+    <code
+      v-for="(v, i) in modelValue"
+      :key="v"
+      :title="names[v] && v"
+      :class="{ named: names[v] }"
+      >{{ names[v] || v
       }}<button
         type="button"
         class="plain"

@@ -1,4 +1,5 @@
 use crate::{
+    clients::Clients,
     pool::{Lease, Shared},
     protocol::{self, Access},
     worker::Backend,
@@ -25,6 +26,7 @@ pub struct Gateway {
     pub traffic: AtomicU64,
     pub failed: Arc<Notify>,
     pub retiring: Mutex<Vec<Arc<Backend>>>,
+    pub clients: Clients,
 }
 impl Gateway {
     pub fn new(pool: Shared, access: Access) -> Self {
@@ -34,6 +36,7 @@ impl Gateway {
             traffic: AtomicU64::new(0),
             failed: Arc::new(Notify::new()),
             retiring: Mutex::new(Vec::new()),
+            clients: Clients::default(),
         }
     }
     pub async fn serve(&self, mut client: TcpStream) -> Result<()> {
@@ -52,9 +55,14 @@ impl Gateway {
             return protocol::reply(&mut client, req.http, 2).await;
         }
         // A rule may block the destination, which SOCKS reports as refused by ruleset.
-        let Some(way) = self.pool.lock().unwrap().decide(&req.target, peer) else {
+        let (way, rule) = self.pool.lock().unwrap().decide_rule(&req.target, peer);
+        // Counted from here until the connection ends.
+        let visit = peer.map(|ip| self.clients.visit(ip, rule));
+        let Some(way) = way else {
+            visit.iter().for_each(|v| v.block());
             return protocol::reply(&mut client, req.http, 2).await;
         };
+        let bytes = visit.as_ref().map(|v| v.bytes.clone()).unwrap_or_default();
         let deadline = Instant::now() + Duration::from_secs(budget);
         let mut skip = None;
         for _ in 0..2 {
@@ -77,8 +85,9 @@ impl Gateway {
                     }
                     // This is the commit point. Neither buffered nor relayed client bytes are retried.
                     timeout(Duration::from_secs(idle), upstream.write_all(&req.pending)).await??;
-                    self.traffic
-                        .fetch_add(req.pending.len() as u64, Ordering::Relaxed);
+                    for total in [&self.traffic, &*bytes] {
+                        total.fetch_add(req.pending.len() as u64, Ordering::Relaxed);
+                    }
                     let idle = Duration::from_secs(idle);
                     // A scheduled session ends after its lifetime so the client reconnects elsewhere.
                     let lifetime = lease.lifetime;
@@ -89,7 +98,7 @@ impl Gateway {
                             None => cut.await,
                         }
                     };
-                    return relay(client, upstream, idle, &self.traffic, end).await;
+                    return relay(client, upstream, idle, [&self.traffic, &bytes], end).await;
                 }
                 Ok(Err(_)) => {
                     // The exit may have been replaced while this attempt was in flight.
@@ -116,7 +125,8 @@ use std::{
 struct Meter<'a> {
     socket: TcpStream,
     bytes: &'a AtomicU64,
-    traffic: &'a AtomicU64,
+    // The gateway's and the client's totals.
+    traffic: [&'a AtomicU64; 2],
 }
 impl AsyncRead for Meter<'_> {
     fn poll_read(
@@ -135,8 +145,10 @@ impl AsyncWrite for Meter<'_> {
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.socket).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = result {
+            let [gateway, client] = self.traffic;
             self.bytes.fetch_add(n as u64, Ordering::Relaxed);
-            self.traffic.fetch_add(n as u64, Ordering::Relaxed);
+            gateway.fetch_add(n as u64, Ordering::Relaxed);
+            client.fetch_add(n as u64, Ordering::Relaxed);
         }
         result
     }
@@ -151,7 +163,7 @@ async fn relay(
     a: TcpStream,
     b: TcpStream,
     idle: Duration,
-    traffic: &AtomicU64,
+    traffic: [&AtomicU64; 2],
     cut: impl Future<Output = ()>,
 ) -> Result<()> {
     let bytes = AtomicU64::new(0);

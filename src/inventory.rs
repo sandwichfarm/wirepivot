@@ -1,5 +1,6 @@
 //! An inventory is prepared and checked in isolation before it replaces a live pool.
 use crate::{
+    clients::{self, Label},
     config::{self, Exit, Policy, Route, Settings},
     gateway::Gateway,
     pool::{Pool, Worker},
@@ -127,6 +128,9 @@ pub struct Saved {
     pub client_endpoint: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub web_exits: Vec<Definition>,
+    // Left out while empty, so older releases still load the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_labels: Vec<Label>,
 }
 impl Saved {
     pub fn load(file: &Path) -> Result<Option<Self>> {
@@ -140,6 +144,7 @@ impl Saved {
             crate::endpoint::valid(&saved.client_endpoint),
             "invalid client endpoint"
         );
+        clients::check(&saved.client_labels)?;
         Ok(Some(saved))
     }
     pub fn persist(&self, file: &Path) -> Result<()> {
@@ -157,6 +162,7 @@ pub struct Inventory {
     pub service: Arc<Gateway>,
     pub web: Vec<Definition>,
     pub client_endpoint: Mutex<String>,
+    pub client_labels: Mutex<Vec<Label>>,
 }
 // Changes that take effect when a prepared inventory goes live.
 pub struct Plan {
@@ -240,6 +246,7 @@ impl Inventory {
             policy,
             web_exits: self.web.clone(),
             client_endpoint: self.client_endpoint.lock().unwrap().clone(),
+            client_labels: self.client_labels.lock().unwrap().clone(),
         }
     }
 
@@ -248,9 +255,14 @@ impl Inventory {
         saved: Option<Saved>,
         previous: Option<&Inventory>,
     ) -> Result<(Arc<Self>, Plan)> {
-        let (policy, web, client_endpoint) = match saved {
-            Some(data) => (Some(data.policy), data.web_exits, data.client_endpoint),
-            None => (None, Vec::new(), String::new()),
+        let (policy, web, client_endpoint, client_labels) = match saved {
+            Some(data) => (
+                Some(data.policy),
+                data.web_exits,
+                data.client_endpoint,
+                data.client_labels,
+            ),
+            None => (None, Vec::new(), String::new(), Vec::new()),
         };
         let mut files = HashMap::new();
         if cfg.admin.as_ref().is_some_and(|a| a.web_exits) {
@@ -412,6 +424,7 @@ impl Inventory {
                 service,
                 web,
                 client_endpoint: Mutex::new(client_endpoint),
+                client_labels: Mutex::new(client_labels),
             }),
             plan,
         ))

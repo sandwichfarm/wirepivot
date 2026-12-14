@@ -330,6 +330,14 @@ impl Pool {
     }
     // The first enabled rule that matches decides, then the default route.
     pub fn decide(&mut self, target: &Target, client: Option<IpAddr>) -> Option<Way> {
+        self.decide_rule(target, client).0
+    }
+    // As decide, and the name of the rule that matched. Empty means the default route.
+    pub fn decide_rule(
+        &mut self,
+        target: &Target,
+        client: Option<IpAddr>,
+    ) -> (Option<Way>, String) {
         let matchers = self.matchers.clone();
         let found = matchers
             .iter()
@@ -338,13 +346,15 @@ impl Pool {
         let n = found.unwrap_or(self.policy.rules.len());
         self.hits[n] += 1;
         let Some(r) = found else {
-            return self.route(&Route::Default);
+            return (self.route(&Route::Default), String::new());
         };
         let rule = &self.policy.rules[r];
-        let mut way = self.route(&rule.to)?;
-        way.countries = rule.countries.clone();
-        way.fallback = rule.fallback;
-        Some(way)
+        let way = self.route(&rule.to).map(|mut way| {
+            way.countries = rule.countries.clone();
+            way.fallback = rule.fallback;
+            way
+        });
+        (way, rule.name.clone())
     }
     pub fn state(&self, i: usize) -> Health {
         let w = &self.workers[i];

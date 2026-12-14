@@ -478,6 +478,8 @@ wg_config="{client}"
     address_change = {"previous": "", "value": "proxy.example.org:3128"}
     request("endpoint", address_change, 500)
     assert request()["client_endpoint"] == ""
+    request("clients", {"address": HOST, "name": "runner"}, 500)
+    assert request()["clients"] == []
     state.rmdir()
     check_admin("/readyz", 200)
     check_admin("/api/status", 403, {"Origin": "https://elsewhere.invalid"})
@@ -659,6 +661,12 @@ wg_config="{client}"
     assert after["policy"] == before["policy"]
     assert after["listen"] == before["listen"]
     assert after["endpoint"] == after["client_endpoint"] == address_change["value"]
+    # Labels save at once, outside the policy revision.
+    request("clients", {"address": HOST, "name": " bad"}, 422)
+    request("clients", {"address": HOST, "name": "runner"})
+    seen = request()["clients"]
+    assert [(c["address"], c["name"]) for c in seen] == [(HOST, "runner")], seen
+    assert request()["policy"] == before["policy"]
     # A worker with no credentials must offer only the no-auth method.
     with socket.socket() as upstream:
         upstream.bind((HOST, 0))
