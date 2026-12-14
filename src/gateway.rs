@@ -38,6 +38,7 @@ impl Gateway {
     }
     pub async fn serve(&self, mut client: TcpStream) -> Result<()> {
         client.set_nodelay(true)?;
+        let peer = client.peer_addr().ok().map(|a| a.ip());
         let (budget, idle) = {
             let p = self.pool.lock().unwrap();
             (p.policy.tuning.budget, p.policy.tuning.idle)
@@ -50,10 +51,14 @@ impl Gateway {
         if !req.target.allowed(&self.access) {
             return protocol::reply(&mut client, req.http, 2).await;
         }
+        // A rule may block the destination, which SOCKS reports as refused by ruleset.
+        let Some(way) = self.pool.lock().unwrap().decide(&req.target, peer) else {
+            return protocol::reply(&mut client, req.http, 2).await;
+        };
         let deadline = Instant::now() + Duration::from_secs(budget);
         let mut skip = None;
         for _ in 0..2 {
-            let Some(lease) = Lease::acquire(&self.pool, skip) else {
+            let Some(lease) = Lease::take(&self.pool, skip, &way) else {
                 break;
             };
             let i = lease.index;

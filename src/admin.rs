@@ -210,7 +210,8 @@ async fn status(State(app): State<App>) -> Json<Value> {
         "local_ips":ips, "automatic_endpoint":automatic, "client_endpoint":custom,
         "policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,
         "uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now(),
-        "active":p.current.map(|i| &p.workers[i].id)
+        "active":p.active().iter().map(|&i| &p.workers[i].id).collect::<Vec<_>>(),
+        "hits":p.hits
     }))
 }
 #[derive(Deserialize)]
@@ -336,7 +337,7 @@ pub fn routes(app: App) -> Router {
                     .unwrap()
             }),
         )
-        .layer(DefaultBodyLimit::max(16384))
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .route(
             "/api/exits",
             post(edit_exit).layer(DefaultBodyLimit::max(512 * 1024)),

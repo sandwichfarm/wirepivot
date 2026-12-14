@@ -21,6 +21,9 @@ fn pool(policy: Mode) -> Shared {
             policy,
             order,
             disabled: vec![],
+            pools: vec![],
+            rules: vec![],
+            default_route: Route::Default,
             tuning: Tuning {
                 min: 2,
                 max: 2,
@@ -79,7 +82,7 @@ async fn policies_and_expiration() {
     let mut policy = p.lock().unwrap().policy.clone();
     policy.policy = Mode::RoundRobin;
     p.lock().unwrap().install(policy.clone());
-    assert!(p.lock().unwrap().current.is_none());
+    assert!(p.lock().unwrap().active().is_empty());
     policy.policy = Mode::Failover;
     p.lock().unwrap().install(policy);
     assert_eq!(next(&p), 0);
@@ -816,13 +819,13 @@ fn reconfigure_keeps_surviving_choice() {
     policy.order.reverse();
     policy.revision += 1;
     p.reconfigure(workers.clone(), policy.clone());
-    assert_eq!(p.workers[p.current.unwrap()].id, "b");
+    assert_eq!(p.workers[p.active()[0]].id, "b");
     // A removed choice is forgotten.
     let keep: Vec<_> = workers.into_iter().filter(|w| w.id != "b").collect();
     policy.order.retain(|id| keep.iter().any(|w| &w.id == id));
     policy.disabled.clear();
     p.reconfigure(keep, policy);
-    assert!(p.current.is_none());
+    assert!(p.active().is_empty());
     // Workers that stop are removed without waiting for the failure limit.
     let generation = p.workers[0].generation;
     p.fail(0, generation, "worker stopped");
@@ -903,6 +906,9 @@ fn tuned(ids: &[&str], mode: Mode, tuning: Tuning, backends: bool) -> Shared {
         order,
         disabled: vec![],
         tuning,
+        pools: vec![],
+        rules: vec![],
+        default_route: Route::Default,
     };
     Arc::new(Mutex::new(Pool::new(policy, workers)))
 }

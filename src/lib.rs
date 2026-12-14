@@ -6,4 +6,5 @@ pub mod gateway;
 pub mod inventory;
 pub mod pool;
 pub mod protocol;
+pub mod rules;
 pub mod worker;
