@@ -2718,6 +2718,19 @@ button.pos:hover:enabled {
   gap: 6px;
   align-items: center;
 }
+.mullvad .own {
+  display: grid;
+  gap: 6px;
+}
+.mullvad .own .problem {
+  color: #a22d2b;
+  font-size: 12.5px;
+}
+.mullvad .account button svg {
+  width: 15px;
+  height: 15px;
+  vertical-align: -2px;
+}
 .mullvad .account input {
   flex: 1;
   font-family: var(--mono);
@@ -2736,6 +2749,11 @@ button.pos:hover:enabled {
 }
 .mullvad .account-info {
   color: var(--green);
+}
+.mullvad .account-info .link {
+  display: inline;
+  font: inherit;
+  text-decoration: underline;
 }
 .mullvad .account-info.problem {
   color: #a22d2b;

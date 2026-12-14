@@ -233,6 +233,19 @@ impl Device {
             address: address?,
         })
     }
+    /// A key the user already has on a Mullvad device, typed into the console.
+    /// Both values go into a profile, so only a real key and a comma-separated
+    /// list of networks, at least one of them IPv4, are accepted.
+    pub fn given(key: &str, address: &str) -> Option<Self> {
+        let parts: Vec<_> = address.split(',').map(str::trim).collect();
+        let valid = parts.iter().all(|p| network(p, false) || network(p, true));
+        (ensure_key(key).is_ok() && valid && parts.iter().any(|p| network(p, false))).then(|| {
+            Self {
+                key: key.to_owned(),
+                address: parts.join(","),
+            }
+        })
+    }
     pub fn profile(&self, pubkey: &str, ipv4: &str) -> Result<String> {
         ensure_key(pubkey)?;
         let ip: Ipv4Addr = ipv4.parse()?;

@@ -356,14 +356,17 @@ struct MullvadPick {
     pubkey: String,
     ipv4: String,
 }
-// Either an account number registers a new device, or `from` reuses the
-// WireGuard key of an existing Mullvad exit and needs no account at all.
+// Exactly one key source: an account number registers a new device, `from`
+// reuses the WireGuard key of an existing Mullvad exit, and `key` with
+// `address` uses a device the user already has. Only the first needs an account.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MullvadImport {
     revision: u64,
     account: Option<String>,
     from: Option<String>,
+    key: Option<String>,
+    address: Option<String>,
     exits: Vec<MullvadPick>,
 }
 fn mullvad_api(app: &App) -> Result<&Mullvad, StatusCode> {
@@ -388,14 +391,19 @@ async fn mullvad_import(
 }
 async fn import_mullvad(app: App, data: MullvadImport) -> Api {
     let api = mullvad_api(&app)?;
-    let (device, registered) = match (&data.account, &data.from) {
-        (None, Some(from)) => {
+    let given = (data.key.as_deref(), data.address.as_deref());
+    let (device, registered) = match (&data.account, &data.from, given) {
+        (None, None, (Some(key), Some(address))) => (
+            Device::given(key, address).ok_or(StatusCode::BAD_REQUEST)?,
+            None,
+        ),
+        (None, Some(from), (None, None)) => {
             let current = app.current.borrow().clone();
             let entry = current.web.iter().find(|e| &e.id == from && e.managed);
             let device = entry.and_then(|e| Device::from_profile(&e.secret));
             (device.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?, None)
         }
-        (Some(account), None) => {
+        (Some(account), None, (None, None)) => {
             if data.exits.is_empty() {
                 return Err(StatusCode::UNPROCESSABLE_ENTITY);
             }
