@@ -843,7 +843,7 @@ async function copy() {
           <p>
             {{
               ready.length
-                ? "New connections use the remaining ready exits."
+                ? "Down exits get no new connections. Degraded ones still do unless they count as failed."
                 : "New connections are refused. Direct fallback is disabled. Probes continue automatically."
             }}
           </p>
@@ -1548,8 +1548,8 @@ async function copy() {
               </div>
               <ArrowRight />
               <div>
-                <b>3 · Old one cools</b>It stops after its connections drain and
-                goes to the end of the cold list.
+                <b>3 · Old one cools</b>It drains for up to the shutdown grace
+                period, stops and goes to the end of the cold list.
               </div>
             </div>
             <div class="hint">

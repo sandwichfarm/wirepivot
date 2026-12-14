@@ -14,7 +14,7 @@ Eligibility requires fresh health evidence, remaining capacity and an enabled wa
 
 ## Warm pool
 
-`warm = N` keeps at most N enabled exits running, in priority order. The rest are cold: no worker process and no probes. When a warm exit goes down, or degrades with `degraded = true`, the next cold exit starts. The failed exit keeps its open sessions until the replacement passes its checks, then drains and goes cold at the end of the queue, behind exits that never failed. If no cold exit is left, a failed exit stays warm and recovers in place. `warm = 0` keeps every exit warm.
+`warm = N` keeps at most N enabled exits running, in priority order. The rest are cold: no worker process and no probes. When a warm exit goes down, or degrades with `degraded = true`, the next cold exit starts. The failed exit keeps its open sessions until the replacement passes its checks, then drains for up to `drain_seconds` and goes cold at the end of the queue, behind exits that never failed. If no cold exit is left, a failed exit stays warm and recovers in place. `warm = 0` keeps every exit warm.
 
 ## Health checks
 

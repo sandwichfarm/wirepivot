@@ -100,6 +100,8 @@ pub struct Pool {
     pub started: Instant,
     order: Vec<usize>,
     pub last: Option<usize>,
+    // Failover's active exit. Retries and overflow do not move it, only a failure.
+    pub current: Option<usize>,
 }
 impl Pool {
     pub fn new(policy: Policy, workers: Vec<Worker>) -> Self {
@@ -113,6 +115,7 @@ impl Pool {
             started: Instant::now(),
             order: vec![],
             last: None,
+            current: None,
         };
         pool.install(policy);
         pool
@@ -134,6 +137,9 @@ impl Pool {
             "Configuration",
             format!("Revision {} applied", p.revision),
         );
+        if self.policy.policy != p.policy {
+            self.current = None
+        }
         self.policy = p;
         self.rebalance();
     }
@@ -145,11 +151,13 @@ impl Pool {
     // Replace the exit list while keeping sessions, counters and the active
     // failover exit for exits that survive the edit.
     pub fn reconfigure(&mut self, workers: Vec<Worker>, policy: Policy) {
-        let last = self.last.and_then(|i| self.workers[i].backend.clone());
+        let backend = |i: Option<usize>| i.and_then(|i| self.workers[i].backend.clone());
+        let (last, current) = (backend(self.last), backend(self.current));
         self.workers = workers;
-        self.last = None;
+        (self.last, self.current) = (None, None);
         self.install(policy);
         self.last = last.and_then(|b| self.find(&b));
+        self.current = current.and_then(|b| self.find(&b));
     }
     pub fn state(&self, i: usize) -> Health {
         let w = &self.workers[i];
@@ -341,13 +349,15 @@ impl Pool {
                 self.event(Some(i), "Routing", "Cold · replaced".to_owned());
             }
         }
-        // Too many after a recovery or a lower limit: cool the lowest priority.
+        // Too many after a recovery or a lower limit: cool the lowest priority,
+        // starting with exits that are not serving yet.
         while good(self) > limit {
-            let i = *enabled
-                .iter()
-                .rev()
-                .find(|&&i| self.workers[i].warm && !self.failed(i))
-                .unwrap();
+            let extra = |serving: bool| {
+                enabled.iter().rev().copied().find(|&i| {
+                    self.workers[i].warm && !self.failed(i) && self.routable(i) == serving
+                })
+            };
+            let i = extra(false).or_else(|| extra(true)).unwrap();
             self.heat(i, false);
         }
         for i in started {
@@ -365,15 +375,23 @@ impl Pool {
         }
         // Prefer healthy exits. Degraded ones are a fallback when they count as failed.
         let strict = self.policy.tuning.degraded;
-        let next = self
-            .pick(skip, strict)
-            .or_else(|| strict.then(|| self.pick(skip, false)).flatten())?;
-        if self.policy.policy == Mode::Failover && self.last != Some(next) {
+        let (next, strict) = match self.pick(skip, strict) {
+            Some(i) => (i, strict),
+            None => (self.pick(skip, false)?, false),
+        };
+        if self.policy.policy == Mode::Failover
+            && !self.current.is_some_and(|i| self.keeps(i, strict))
+        {
+            self.current = Some(next);
             let reason = "Active for failover".to_owned();
             self.event(Some(next), "Routing", reason);
         }
         self.last = Some(next);
         Some(next)
+    }
+    // Whether an exit is healthy enough to stay failover's active exit.
+    fn keeps(&self, i: usize, strict: bool) -> bool {
+        self.routable(i) && !(strict && self.failed(i))
     }
     fn pick(&self, skip: Option<usize>, strict: bool) -> Option<usize> {
         let limit = self.policy.tuning.limit;
@@ -400,7 +418,7 @@ impl Pool {
             }
             // Stay on the active exit until it fails. Never move back on our own.
             Mode::Failover => self
-                .last
+                .current
                 .filter(|&i| eligible(i))
                 .or_else(|| self.order.iter().copied().find(|&i| eligible(i))),
             Mode::Random => {

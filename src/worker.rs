@@ -264,9 +264,11 @@ impl Backend {
         Ok(())
     }
     pub async fn monitor(self: Arc<Self>, pool: Shared, urls: Vec<Uri>, tls: TlsConnector) {
-        // A managed worker reports when its SOCKS port is open.
+        // A managed worker reports when its SOCKS port is open. A permit stored while
+        // the exit was cold must not skip that wait, so check the port as well.
         if self.managed() {
-            self.wake.notified().await
+            self.wake.notified().await;
+            let _ = timeout(Duration::from_secs(10), self.listening()).await;
         }
         loop {
             let (generation, t) = {

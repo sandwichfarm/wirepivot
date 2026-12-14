@@ -66,11 +66,24 @@ async fn policies_and_expiration() {
     assert_eq!(next(&p), 1);
     advance(Duration::from_secs(4)).await;
     assert_eq!(next(&p), 1);
+    // Overflow and retries borrow another exit without moving the active one.
     p.lock().unwrap().policy.tuning.limit = 1;
     let held = Lease::acquire(&p, None).unwrap();
     assert_eq!(next(&p), 0);
     drop(held);
+    assert_eq!(next(&p), 1);
     p.lock().unwrap().policy.tuning.limit = 1024;
+    assert_eq!(Lease::acquire(&p, Some(1)).unwrap().index, 0);
+    assert_eq!(next(&p), 1);
+    // A new strategy starts without an active exit.
+    let mut policy = p.lock().unwrap().policy.clone();
+    policy.policy = Mode::RoundRobin;
+    p.lock().unwrap().install(policy.clone());
+    assert!(p.lock().unwrap().current.is_none());
+    policy.policy = Mode::Failover;
+    p.lock().unwrap().install(policy);
+    assert_eq!(next(&p), 0);
+    p.lock().unwrap().fail(0, 2, "stopped");
     // Health evidence goes stale.
     advance(Duration::from_secs(11)).await;
     assert!(!p.lock().unwrap().available());
@@ -802,13 +815,13 @@ fn reconfigure_keeps_surviving_choice() {
     policy.order.reverse();
     policy.revision += 1;
     p.reconfigure(workers.clone(), policy.clone());
-    assert_eq!(p.workers[p.last.unwrap()].id, "b");
+    assert_eq!(p.workers[p.current.unwrap()].id, "b");
     // A removed choice is forgotten.
     let keep: Vec<_> = workers.into_iter().filter(|w| w.id != "b").collect();
     policy.order.retain(|id| keep.iter().any(|w| &w.id == id));
     policy.disabled.clear();
     p.reconfigure(keep, policy);
-    assert!(p.last.is_none());
+    assert!(p.current.is_none());
     // Workers that stop are removed without waiting for the failure limit.
     let generation = p.workers[0].generation;
     p.fail(0, generation, "worker stopped");
@@ -1009,40 +1022,37 @@ fn warm_pool_replaces_failed_exits() {
     assert_eq!(states(&p), [Cold, Cold, Ready, Ready]);
     down(&p, 2);
     assert_eq!(states(&p), [Warming, Cold, Down, Ready]);
-    // If the failed exit recovers first, the lowest priority extra goes cold.
+    // If the failed exit recovers first, an extra that is not serving yet goes cold.
     up(&p, 2);
-    assert_eq!(states(&p), [Warming, Cold, Ready, Cold]);
-    up(&p, 0);
-    assert_eq!(states(&p), [Ready, Cold, Ready, Cold]);
+    assert_eq!(states(&p), [Cold, Cold, Ready, Ready]);
     {
         let p = p.lock().unwrap();
-        let backends: Vec<_> = p.workers.iter().map(|w| w.warm).collect();
-        assert_eq!(backends, [true, false, true, false]);
+        let warm: Vec<_> = p.workers.iter().map(|w| w.warm).collect();
+        assert_eq!(warm, [false, false, true, true]);
         assert!(p.events.iter().any(|e| e.3 == "Cold · replaced"));
     }
     // Degraded exits are replaced when they count as failed.
     {
         let mut p = p.lock().unwrap();
         p.policy.tuning.degraded = true;
-        let generation = p.workers[0].generation;
-        p.observe(0, generation, None, "probe failed");
+        let generation = p.workers[2].generation;
+        p.observe(2, generation, None, "probe failed");
     }
-    // d went cold without failing, so it starts before b, which failed.
-    assert_eq!(states(&p), [Degraded, Cold, Ready, Warming]);
-    up(&p, 3);
-    assert_eq!(states(&p), [Cold, Cold, Ready, Ready]);
-    // Disabled exits go cold. A lower limit cools the lowest priority.
+    assert_eq!(states(&p), [Warming, Cold, Degraded, Ready]);
+    up(&p, 0);
+    assert_eq!(states(&p), [Ready, Cold, Cold, Ready]);
+    // Disabled exits go cold. A lower limit cools an exit that is not serving yet.
     let mut policy = p.lock().unwrap().policy.clone();
     policy.disabled = vec!["a".into(), "b".into()];
     p.lock().unwrap().install(policy.clone());
-    assert_eq!(states(&p), [Disabled, Disabled, Ready, Ready]);
+    assert_eq!(states(&p), [Disabled, Disabled, Warming, Ready]);
     policy.tuning.warm = 1;
     p.lock().unwrap().install(policy.clone());
-    assert_eq!(states(&p), [Disabled, Disabled, Ready, Cold]);
+    assert_eq!(states(&p), [Disabled, Disabled, Cold, Ready]);
     // With no cold exit left, a failed exit stays and recovers in place.
-    down(&p, 2);
-    assert_eq!(states(&p)[2..], [Down, Warming]);
     down(&p, 3);
+    assert_eq!(states(&p)[2..], [Warming, Down]);
+    down(&p, 2);
     assert_eq!(states(&p)[2..], [Down, Down]);
     // No limit keeps every exit warm.
     policy.tuning.warm = 0;
@@ -1055,6 +1065,23 @@ fn warm_pool_replaces_failed_exits() {
     p.lock().unwrap().install(policy);
     assert_eq!(states(&p)[0], Disabled);
     assert!(!p.lock().unwrap().workers[0].warm);
+}
+
+#[test]
+fn state_saved_by_older_releases_loads() {
+    use std::io::Write;
+    // The shape a deployment running random_time saved before this release.
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(br#"{"revision":11,"policy":"random_time","tuning":{"min":15,"max":45,"interval":15,"timeout":5,"passes":2,"hold":10,"total":4096,"limit":1024,"budget":4,"idle":300},"order":["a","b"],"disabled":[]}"#).unwrap();
+    let saved = wirepivot::inventory::Saved::load(file.path())
+        .unwrap()
+        .unwrap();
+    let t = &saved.policy.tuning;
+    assert_eq!(saved.policy.policy, Mode::Random);
+    assert_eq!(
+        (t.schedule, t.min, t.max, t.failures, t.warm),
+        (false, 15, 45, 2, 0)
+    );
 }
 
 async fn probed(rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>, wait: u64) -> bool {
