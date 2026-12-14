@@ -39,6 +39,7 @@ export const data = {
   exits: ids.map((id, i) => ({
     state: "Ready",
     health: "Ready",
+    continent: "Europe",
     worker: {
       id,
       city: ["Amsterdam", "Frankfurt", "Helsinki", "London"][i],
