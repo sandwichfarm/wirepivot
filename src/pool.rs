@@ -188,8 +188,13 @@ impl Pool {
     }
     pub fn standby(&self, i: usize) -> Option<&Arc<Backend>> {
         let w = &self.workers[i];
+        // A new tunnel often fails its first probes while it starts, so the old
+        // one stands in until the new one is ready, not only while it warms.
         let usable = self.policy.tuning.handover
-            && matches!(self.state(i), Health::Warming | Health::Recovering);
+            && matches!(
+                self.state(i),
+                Health::Warming | Health::Recovering | Health::Down
+            );
         w.standby.as_ref().filter(|b| usable && !b.is_cut())
     }
     // Down, or degraded when degraded exits count as failed.

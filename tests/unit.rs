@@ -1306,8 +1306,9 @@ async fn handover_standby_takes_sessions_until_the_successor_is_ready() {
         p.install(policy);
         p.workers[0].standby.is_some()
     };
+    // A new tunnel that fails a probe while it starts still has its stand-in.
     assert!(reset(&p, &|_| ()));
-    assert!(p.lock().unwrap().standby(0).is_none());
+    assert!(p.lock().unwrap().standby(0).is_some());
     assert!(!reset(&p, &|q| q.tuning.handover = false));
     assert!(!reset(&p, &|q| {
         q.tuning.handover = true;
