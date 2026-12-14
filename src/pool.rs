@@ -280,12 +280,9 @@ impl Pool {
         }
         let after = self.state(i);
         if matches!(after, Health::Ready | Health::Degraded) {
-            // The successor is ready, so its predecessor may start to drain.
-            self.workers[i]
-                .standby
-                .take()
-                .iter()
-                .for_each(|b| b.release());
+            // The successor is ready, so its predecessor may start to drain. The
+            // reference stays so its open sessions still count against this exit.
+            self.workers[i].standby.iter().for_each(|b| b.release());
         }
         if before != after {
             self.event(Some(i), "Health", format!("{after:?} · {reason}"));

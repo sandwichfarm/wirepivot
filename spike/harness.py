@@ -61,9 +61,13 @@ state_file = "{tmp}/state.json"
 web_exits = true
 ''')
         self.exits = {}
+        keys = {name: (keypair(), keypair()) for name in "ab"}
+        self.keys = keys
         for name in "ab":
-            priv, pub = keypair()
-            other, peer = keypair()
+            (priv, pub), (other, peer) = keys[name]
+            # Every server also accepts the other exit's key at 10.88.0.3, so a
+            # profile can keep its key and move to another server (Mullvad style).
+            guest = keys["b" if name == "a" else "a"][0][1]
             udp = port(socket.SOCK_DGRAM)
             tunnels = ""
             for listener, tls in ((8443, ctx), (8888, None)):
@@ -83,6 +87,9 @@ ListenPort = {udp}
 [Peer]
 PublicKey = {pub}
 AllowedIPs = 10.88.0.2/32
+[Peer]
+PublicKey = {guest}
+AllowedIPs = 10.88.0.3/32
 {tunnels}""")
             self.launch(WP, "-s", "-c", str(tmp / f"{name}-peer.conf"))
             self.exits[name] = dict(
@@ -221,9 +228,6 @@ class Workload:
         if s:
             s.close()
 
-    def report_now(self):
-        return {}
-
     def report(self):
         self.thread.join()
         return dict(ok=self.ok, absorbed_idle_closes=self.absorbed,
@@ -295,9 +299,93 @@ def profile_edit(lab):
         e["secret"] += "# rotated\n"
         lab.edit("edit", exit=e)
         time.sleep(1.5)
-        r = w.report_now()
-        r["after_edit"] = probe(lab)
-        out[name] = dict(w.report(), after_edit=r["after_edit"])
+        after = probe(lab)
+        out[name] = dict(w.report(), after_edit=after)
+        lab.ready()
+    return out
+
+
+def disable(lab):
+    """The serving exit is disabled in the policy, as an operator rotation."""
+    out = {}
+    for name, gap in WORKLOADS:
+        w = Workload(lab, gap, 6)
+        current = serving(lab, w)
+        time.sleep(1)
+        lab.policy(disabled=[current])
+        out[name] = w.report()
+        lab.policy(disabled=[])
+        lab.ready()
+    return out
+
+
+def probe(lab):
+    """Where a new session goes, and each exit's state, right now."""
+    try:
+        s = open_session(lab)
+        s.sendall(b"x\n")
+        label = readline(s, time.monotonic() + 5)[:1].decode()
+        s.close()
+    except Exception as e:  # noqa: BLE001
+        label = "failed: " + type(e).__name__
+    states = {e["worker"]["id"]: e["state"] for e in lab.request()["exits"]}
+    return dict(new_session=label, states=states)
+
+
+class Prober:
+    """Opens a fresh session every 0.2 s and records where it went."""
+
+    def __init__(self, lab, seconds):
+        self.lab, self.seconds, self.seen = lab, seconds, []
+        self.start = time.monotonic()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while time.monotonic() - self.start < self.seconds:
+            label = probe(self.lab)["new_session"]
+            t = round(time.monotonic() - self.start, 1)
+            if not self.seen or self.seen[-1][1] != label:
+                self.seen.append((t, label))
+            time.sleep(0.2)
+
+    def report(self):
+        self.thread.join()
+        return self.seen
+
+
+def serving(lab, w):
+    until(lambda: w.exits, 10)
+    return w.exits[-1][1]
+
+
+# A stream is always mid-request (a websocket or a download); keepalive has
+# think time between requests, like an HTTP/1.1 client.
+WORKLOADS = (("stream", 0), ("keepalive", 0.5))
+
+
+# Each scenario returns a dict of workload reports.
+def lifetime(lab):
+    """random policy with schedule: every session ends after 2 s."""
+    out = {}
+    for name, gap in WORKLOADS:
+        out[name] = Workload(lab, gap, 7).report()
+    return out
+
+
+def profile_edit(lab):
+    """The serving exit's profile changes: its worker retires and drains."""
+    out = {}
+    for name, gap in WORKLOADS:
+        w = Workload(lab, gap, 6)
+        current = serving(lab, w)
+        time.sleep(1)
+        e = lab.exits[current]
+        e["secret"] += "# rotated\n"
+        lab.edit("edit", exit=e)
+        time.sleep(1.5)
+        after = probe(lab)
+        out[name] = dict(w.report(), after_edit=after)
         lab.ready()
     return out
 
@@ -330,20 +418,47 @@ def cold(lab):
     return out
 
 
-def swap(lab):
-    """One-exit pool. Exit a's profile moves to another server (b's profile)
-    while a stream is open. Does the stream survive, and can new sessions
-    start right away?"""
+def swap(lab, secret=None):
+    """One-exit pool. Exit a's profile moves to another server (b's profile:
+    another key too) while a stream is open. Does the stream survive, and can
+    new sessions start right away? A session opened while the old tunnel
+    stands in is held past the switch, then the exit's session count is read:
+    it must return to 0: sessions from before the edit do not count."""
     w = Workload(lab, 0, 6)
     serving(lab, w)
     p = Prober(lab, 6)
     time.sleep(1)
-    lab.edit("edit", exit=dict(lab.exits["a"], secret=lab.exits["b"]["secret"]))
-    return dict(stream=w.report(), new_sessions=p.report())
+    lab.edit("edit", exit=dict(lab.exits["a"], secret=secret or lab.exits["b"]["secret"]))
+    time.sleep(0.3)
+    try:
+        held = open_session(lab)
+        held.sendall(b"held\n")
+        held_on = readline(held, time.monotonic() + 5)[:1].decode()
+    except Exception as e:  # noqa: BLE001
+        held, held_on = None, "failed: " + type(e).__name__
+    seen = p.report()
+    if held:
+        held.close()
+    time.sleep(0.5)
+    count = lab.request()["exits"][0]["worker"]["count"]
+    return dict(stream=w.report(), new_sessions=seen, held_session_exit=held_on,
+                count_after_close=count, expected_count=0)
+
+
+def swap_same_key(lab):
+    """As swap, but the profile keeps its private key and only the server
+    changes, as when a Mullvad or Surfshark profile moves to another server."""
+    a, b = lab.exits["a"]["secret"], lab.exits["b"]["secret"]
+    field = lambda text, key: text.split(key + " = ")[1].split("\n")[0]  # noqa: E731
+    moved = (a.replace(field(a, "PublicKey"), field(b, "PublicKey"))
+              .replace(field(a, "Endpoint"), field(b, "Endpoint"))
+              .replace("Address = 10.88.0.2/32", "Address = 10.88.0.3/32"))
+    return swap(lab, moved)
 
 
 SCENARIOS = {
     "swap": (swap, dict(added="a"), ""),
+    "swap-same-key": (swap_same_key, dict(added="a"), ""),
     "lifetime": (lifetime, dict(extra='policy = "random"'),
                  "schedule = true\nmin = 2\nmax = 2"),
     "profile-edit": (profile_edit, {}, ""),
