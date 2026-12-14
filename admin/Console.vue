@@ -55,6 +55,8 @@ import {
   CornerDownRight,
   Globe,
   Route,
+  ListOrdered,
+  Gauge,
 } from "lucide-vue-next";
 const page = ref("Overview");
 const tabs = [
@@ -79,6 +81,49 @@ const policies = [
   ],
 ];
 const modes = ["round_robin", "random", "failover"];
+// What a strategy prefers among the exits it may use.
+const selections = [
+  [
+    "order",
+    "Exit order",
+    ListOrdered,
+    "Use exits in their order on the Exits tab.",
+  ],
+  [
+    "spread",
+    "Location diversity",
+    Globe,
+    "Prefer an exit in a different place from the last one.",
+  ],
+  [
+    "speed",
+    "Speed",
+    Gauge,
+    "Test each exit's download speed on a schedule and prefer faster exits.",
+  ],
+];
+// Diversity levels, coarsest first. Each is good enough at its own level.
+const levels = {
+  continent: "A different continent",
+  country: "A different country",
+  city: "A different city",
+};
+const SPEED = {
+  url: "https://speed.cloudflare.com/__down?bytes=10000000",
+  every: 1800,
+  size: 10,
+  prefer: "weighted",
+  floor: 0,
+};
+// Selection settings are left out of the policy while at their defaults.
+function readSpeed(s) {
+  const out = { ...SPEED, ...s };
+  return { ...out, every: format(out.every) };
+}
+const writeSpeed = (s) => ({ ...s, every: parse(s.every) });
+// Speed settings only count while speed is selected. Otherwise send the
+// defaults, so a field left half-edited cannot fail the save.
+const speedOf = (p) => writeSpeed(p.select === "speed" ? p.speed : readSpeed());
 const fields = {
   interval: "Probe interval",
   timeout: "Probe timeout",
@@ -167,7 +212,9 @@ const exits = computed(() =>
       has_credentials,
       mullvad_device,
       handover,
+      continent,
     }) => ({
+      continent,
       has_credentials,
       mullvad_device,
       handover,
@@ -234,7 +281,10 @@ const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
 function unpack(p, list) {
   const at = (id) => list.findIndex((e) => e.id === id);
   return {
+    select: "order",
+    spread: "country",
     ...p.tuning,
+    speed: readSpeed(p.tuning.speed),
     // Left out of the policy while off.
     handover: !!p.tuning.handover,
     min: format(p.tuning.min),
@@ -245,7 +295,10 @@ function unpack(p, list) {
     pools: (p.pools || []).map((pool) => ({
       name: pool.name,
       policy: modes.indexOf(pool.policy),
+      select: "order",
+      spread: "country",
       ...pool.rotation,
+      speed: readSpeed(pool.rotation.speed),
       min: format(pool.rotation.min),
       max: format(pool.rotation.max),
       probes: pool.probes,
@@ -261,13 +314,23 @@ function pack() {
   return {
     revision: rev.value,
     policy: modes[policy],
-    tuning: { ...tuning, min: parse(min), max: parse(max) },
+    tuning: {
+      ...tuning,
+      min: parse(min),
+      max: parse(max),
+      speed: speedOf(tuning),
+    },
     order: order.map((i) => exits.value[i].id),
     disabled: exits.value.filter((_, i) => !enabled[i]).map((e) => e.id),
     pools: pools.map((p) => ({
       name: p.name,
       policy: modes[p.policy],
-      rotation: { ...pick(p, own), min: parse(p.min), max: parse(p.max) },
+      rotation: {
+        ...pick(p, [...own, "select", "spread"]),
+        speed: speedOf(p),
+        min: parse(p.min),
+        max: parse(p.max),
+      },
       probes: p.probes,
       exits: p.order.map((i) => exits.value[i].id),
     })),
@@ -721,6 +784,15 @@ function rotationProblem(d, keys) {
   }
   if (d.timeout >= d.interval)
     return "The probe timeout must be shorter than the interval.";
+  if (d.select === "speed") {
+    const every = parse(d.speed.every);
+    if (!(every >= 60 && every <= 604800))
+      return "Test speed between every 1m and every 7d.";
+    if (!(d.speed.size >= 1 && d.speed.size <= 1000))
+      return "Download between 1 and 1000 MB per speed test.";
+    if (!d.speed.url.startsWith("https://"))
+      return "Enter an https:// URL for the speed test.";
+  }
   return "";
 }
 const validation = computed(() => {
@@ -752,10 +824,30 @@ const validation = computed(() => {
 });
 const strategy = (p) =>
   policies[p.policy][0] +
-  (p.policy === 1 && p.schedule ? ", " + p.min + "–" + p.max : "");
+  (p.policy === 1 && p.schedule ? ", " + p.min + "–" + p.max : "") +
+  {
+    order: "",
+    spread: " · different " + p.spread,
+    speed: p.speed.prefer === "fastest" ? " · fastest" : " · by speed",
+  }[p.select];
+// The selection settings in full, for the review.
+const selectionLine = (p) =>
+  p.select === "speed"
+    ? [
+        p.speed.prefer === "fastest" ? "Fastest exit" : "Shared by speed",
+        "test every " + p.speed.every,
+        p.speed.size + " MB",
+        p.speed.floor ? "skip below " + p.speed.floor + " Mbps" : "no floor",
+        p.speed.url,
+      ].join(" · ")
+    : p.select === "spread"
+      ? levels[p.spread]
+      : "Exit order";
 // A pool's settings and members, one line each, for the review.
 const poolLines = (p) => [
-  strategy(p) +
+  selectionLine(p) +
+    " · " +
+    strategy(p) +
     " · warm " +
     (p.warm || "all") +
     " · checks " +
@@ -800,6 +892,8 @@ const changes = computed(() => {
     out = [];
   if (l.policy !== d.policy)
     out.push(["Strategy", policies[l.policy][0], policies[d.policy][0]]);
+  if (selectionLine(l) !== selectionLine(d))
+    out.push(["Exit selection", selectionLine(l), selectionLine(d)]);
   const on = (v) => (v ? "On" : "Off");
   for (const key in toggles)
     if (l[key] !== d[key]) out.push([toggles[key], on(l[key]), on(d[key])]);
@@ -853,6 +947,105 @@ function move(from, to) {
   a.splice(Math.max(0, Math.min(to, a.length - 1)), 0, ...a.splice(from, 1));
 }
 const large = computed(() => cur.value.order.length > LARGE);
+// Where an exit is at one level, as the gateway reads its profile.
+const scale = ["city", "country", "continent"];
+const placeOf = (e, level) =>
+  level === "city"
+    ? e.city.trim() && e.cc + "/" + e.city.trim().toLowerCase()
+    : level === "country"
+      ? e.cc
+      : e.continent;
+// Known to be apart at this level or a coarser one, as in the gateway.
+const apart = (a, b, level) =>
+  scale.slice(scale.indexOf(level)).some((l) => {
+    const [x, y] = [placeOf(a, l), placeOf(b, l)];
+    return x && y && x !== y;
+  });
+// Why location diversity may not work as chosen for the current exits.
+const placeNotes = computed(() => {
+  const list = members(cur.value),
+    level = cur.value.spread,
+    out = [];
+  if (list.length < 2) return ["Diversity needs at least two exits."];
+  const who = pi.value < 0 ? "your exits" : "the exits in this pool";
+  const lack = (field, name) => {
+    const n = list.filter((e) => !e[field].trim()).length;
+    if (n === list.length)
+      out.push("None of " + who + " have a " + name + " defined.");
+    else if (n)
+      out.push(
+        "Not all of " +
+          who +
+          " have a " +
+          name +
+          " defined: " +
+          n +
+          " of " +
+          list.length +
+          (n === 1 ? " is" : " are") +
+          " missing one.",
+      );
+  };
+  if (level === "city") lack("city", "city");
+  lack("country", "country");
+  const unknown = list.filter((e) => e.cc && !e.continent).length;
+  if (level === "continent" && unknown)
+    out.push(
+      "Some of " +
+        who +
+        " have a country code with no known continent: " +
+        unknown +
+        " of " +
+        list.length +
+        ".",
+    );
+  const pairs = (l) => list.some((a) => list.some((b) => apart(a, b, l)));
+  if (!pairs(level)) {
+    const finer = scale.slice(0, scale.indexOf(level)).reverse().find(pairs);
+    out.push(
+      (list.some((e) => placeOf(e, level))
+        ? "All of " +
+          who +
+          (level === "continent" ? " are on" : " are in") +
+          " one " +
+          level +
+          ". "
+        : "") +
+        (finer
+          ? "A different " + finer + " is used instead."
+          : "Any exit may follow any other."),
+    );
+  }
+  return out;
+});
+// Measured download speeds, relative to the fastest exit shown.
+const mbps = (e) =>
+  e.speed == null ? "Untested" : Math.round(e.speed) + " Mbps";
+const fastest = computed(() =>
+  Math.max(1, ...members(cur.value).map((e) => e.speed || 0)),
+);
+const tested = (e) =>
+  e.tested
+    ? "tested " + format(Math.max(1, snapshot.value.now - e.tested)) + " ago"
+    : "";
+// How each strategy uses a selection, by policy index.
+const spreadHints = [
+  "Round robin takes the least recently used exit that is far enough from the last one.",
+  "Random draws among the exits that are far enough from the last one.",
+  "When the active exit fails, the next exit far enough from it takes over.",
+];
+const speedHints = {
+  weighted: [
+    "Faster exits come round more often, in proportion to their speed.",
+    "Faster exits are drawn more often, in proportion to their speed.",
+    "When the active exit fails, the fastest usable exit takes over.",
+  ],
+  fastest: [
+    "Every new connection goes to the fastest usable exit.",
+    "Every new connection goes to the fastest usable exit.",
+    "When the active exit fails, the fastest usable exit takes over.",
+  ],
+};
 const query = ref(""),
   tier = ref("All"),
   position = ref(null);
@@ -919,13 +1112,13 @@ function health(list) {
 }
 function newPool() {
   const d = draft.value;
-  const keys = [...own, "policy", "min", "max"];
+  const keys = [...own, "policy", "min", "max", "select", "spread", "speed"];
   let name = "New pool",
     n = 1;
   while (d.pools.some((p) => p.name === name)) name = "New pool " + ++n;
   d.pools.push({
     name,
-    ...pick(d, keys),
+    ...clone(pick(d, keys)),
     probes: [],
     order: d.pools.length ? [] : [...d.order],
   });
@@ -961,7 +1154,10 @@ function deletePool() {
   const d = draft.value;
   const [p] = d.pools.splice(pi.value, 1);
   if (!d.pools.length) {
-    Object.assign(d, pick(p, [...own, "policy", "min", "max"]));
+    Object.assign(
+      d,
+      pick(p, [...own, "policy", "min", "max", "select", "spread", "speed"]),
+    );
     d.order = [...p.order];
     d.route = "default";
   }
@@ -2393,12 +2589,27 @@ async function copy() {
             <div class="sections pool-tabs">
               <button
                 class="plain"
-                v-for="t in ['Rotation', 'Warm pool', 'Health checks', 'Exits']"
+                v-for="t in [
+                  'Rotation',
+                  'Selection',
+                  'Warm pool',
+                  'Health checks',
+                  'Exits',
+                ]"
                 :aria-pressed="poolTab === t"
                 @click="poolTab = t"
               >
                 {{ t
                 }}<span
+                  class="num warn"
+                  v-if="
+                    t === 'Selection' &&
+                    cur.select === 'spread' &&
+                    placeNotes.length
+                  "
+                  :title="placeNotes.join(' ')"
+                  ><AlertTriangle /></span
+                ><span
                   v-if="
                     t === 'Exits' ||
                     (t === 'Health checks' && pi >= 0 && cur.probes.length)
@@ -2485,6 +2696,128 @@ async function copy() {
                     <div class="hint">
                       <Info />The active exit keeps its place after a switch. It
                       doesn’t move back on its own when the old exit recovers.
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+            <div class="padded pool-body" v-if="poolTab === 'Selection'">
+              <p>
+                Which exits should
+                {{ policies[cur.policy][0].toLowerCase() }} prefer{{
+                  pi >= 0 ? " in this pool" : ""
+                }}? A preference never refuses a connection. When no exit fits
+                it, any usable exit serves.
+              </p>
+              <div class="choices">
+                <template v-for="[key, name, icon, desc] in selections">
+                  <button
+                    :aria-pressed="cur.select === key"
+                    :class="{ open: cur.select === key && key !== 'order' }"
+                    @click="cur.select = key"
+                  >
+                    <component :is="icon" /><span
+                      ><b>{{ name }}</b
+                      ><small>{{ desc }}</small></span
+                    ><i class="right radio" />
+                  </button>
+                  <div
+                    class="nested"
+                    v-if="cur.select === key && key === 'spread'"
+                  >
+                    <div class="seg levels">
+                      <button
+                        class="plain"
+                        v-for="(label, l) in levels"
+                        :aria-pressed="cur.spread === l"
+                        @click="cur.spread = l"
+                      >
+                        {{ label }}
+                      </button>
+                    </div>
+                    <div class="hint">
+                      <Info />{{ spreadHints[cur.policy] }} Without one, a finer
+                      level is tried, then any exit.
+                    </div>
+                    <div class="alert note" v-for="n in placeNotes">
+                      <AlertTriangle />{{ n }}
+                    </div>
+                    <div class="alert ok note" v-if="!placeNotes.length">
+                      <CheckCircle2 />Every exit has the location this level
+                      needs.
+                    </div>
+                  </div>
+                  <div
+                    class="nested"
+                    v-if="cur.select === key && key === 'speed'"
+                  >
+                    <div class="seg levels">
+                      <button
+                        class="plain"
+                        v-for="[v, label] in [
+                          ['weighted', 'Share by speed'],
+                          ['fastest', 'Fastest only'],
+                        ]"
+                        :aria-pressed="cur.speed.prefer === v"
+                        @click="cur.speed.prefer = v"
+                      >
+                        {{ label }}
+                      </button>
+                    </div>
+                    <div class="hint">
+                      <Info />{{ speedHints[cur.speed.prefer][cur.policy] }}
+                    </div>
+                    <div class="inputs">
+                      <label
+                        >Test every<span
+                          ><input
+                            v-model.trim="cur.speed.every"
+                            class="mono" /></span
+                      ></label>
+                      <label
+                        >Download up to<span
+                          ><input
+                            type="number"
+                            min="1"
+                            v-model.number="cur.speed.size"
+                          /><span class="unit">MB</span></span
+                        ></label
+                      >
+                      <label
+                        >Skip exits below<span
+                          ><input
+                            type="number"
+                            min="0"
+                            v-model.number="cur.speed.floor"
+                          /><span class="unit">Mbps</span></span
+                        ></label
+                      >
+                      <label
+                        >Speed test URL<span
+                          ><input
+                            v-model.trim="cur.speed.url"
+                            class="mono" /></span
+                      ></label>
+                    </div>
+                    <div class="speeds">
+                      <div class="speed" v-for="e in members(cur)">
+                        <b :class="'flag ' + e.cc" :data-cc="e.cc" /><code>{{
+                          e.id
+                        }}</code
+                        ><span class="track"
+                          ><i
+                            :style="{
+                              width: ((e.speed || 0) / fastest) * 100 + '%',
+                            }"
+                        /></span>
+                        <b class="rate">{{ mbps(e) }}</b>
+                        <small>{{ tested(e) }}</small>
+                      </div>
+                    </div>
+                    <div class="hint">
+                      <Clock3 />Warm exits are tested one at a time through
+                      their tunnel. The warm pool starts the fastest measured
+                      exits first. Cold exits keep their last result.
                     </div>
                   </div>
                 </template>
@@ -2699,6 +3032,9 @@ async function copy() {
                     /><span class="who"
                       ><code>{{ e.id }}</code
                       ><small v-if="large">{{ e.city }}</small></span
+                    ><small class="rate" v-if="cur.select === 'speed'">{{
+                      mbps(e)
+                    }}</small
                     ><span
                       class="badge Active"
                       v-if="snapshot.active.includes(e.id)"

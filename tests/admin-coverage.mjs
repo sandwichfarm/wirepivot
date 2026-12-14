@@ -709,6 +709,163 @@ try {
   data.active = [];
   await page.clock.fastForward(5100);
   await visible("Revision 50");
+
+  // Exit selection: order, location diversity and its data warnings, speed.
+  const places = structuredClone(data.exits);
+  const select = (name) =>
+    page.locator(".choices > button", { hasText: name }).click();
+  const labelled = (name) => page.getByLabel(name);
+  await click("Pools");
+  await tab("Selection");
+  await select("Location diversity");
+  await click("A different continent");
+  await visible(
+    "All of your exits are on one continent. A different country is used instead.",
+  );
+  await page.locator(".pool-tabs .num.warn").waitFor();
+  await click("A different city");
+  await visible("Every exit has the location this level needs.");
+  await click("A different country");
+  await select("Speed");
+  await click("Fastest only");
+  await visible("Every new connection goes to the fastest usable exit.");
+  for (const [every, size, url, problem] of [
+    ["30s", 10, "https://a.example/x", "Test speed between every 1m"],
+    ["8d", 10, "https://a.example/x", "Test speed between every 1m"],
+    ["1h", 0, "https://a.example/x", "Download between 1 and 1000 MB"],
+    ["1h", 1001, "https://a.example/x", "Download between 1 and 1000 MB"],
+    ["1h", 25, "http://a.example/x", "Enter an https:// URL"],
+  ]) {
+    await labelled("Test every").fill(every);
+    await labelled("Download up to").fill(String(size));
+    await labelled("Speed test URL").fill(url);
+    await visible(problem);
+  }
+  await labelled("Speed test URL").fill("https://speed.example.net/25MB.bin");
+  await labelled("Skip exits below").fill("20");
+  await click("Review changes");
+  await visible("Exit selection");
+  await visible(
+    "Fastest exit · test every 1h · 25 MB · skip below 20 Mbps · https://speed.example.net/25MB.bin",
+  );
+  await click("Apply revision 51");
+  await visible("Revision 51 applied");
+  assert.equal(data.policy.tuning.select, "speed");
+  assert.deepEqual(data.policy.tuning.speed, {
+    url: "https://speed.example.net/25MB.bin",
+    every: 3600,
+    size: 25,
+    prefer: "fastest",
+    floor: 20,
+  });
+  // Measured speeds show beside each exit.
+  Object.assign(data.exits[0].worker, { speed: 92.4, tested: data.now - 300 });
+  await page.clock.fastForward(5100);
+  await click("Pools");
+  await visible("Round robin · fastest");
+  await tab("Selection");
+  await visible("92 Mbps");
+  await visible("tested 5m ago");
+  await visible("Untested");
+  await click("Share by speed");
+  await visible("Faster exits come round more often");
+  await labelled("Skip exits below").fill("0");
+  await tab("Exits");
+  await visible("92 Mbps");
+  await click("Review changes");
+  await visible(
+    "Shared by speed · test every 1h · 25 MB · no floor · https://speed.example.net/25MB.bin",
+  );
+  await click("Discard");
+  // Missing or uniform locations explain how diversity falls back.
+  await click("Pools");
+  await tab("Selection");
+  await select("Location diversity");
+  await visible("Round robin · different country");
+  const locate = async (list, level, notes) => {
+    list.forEach(([city, country, continent], k) =>
+      Object.assign(data.exits[k], {
+        continent,
+        worker: { ...data.exits[k].worker, city, country },
+      }),
+    );
+    await page.clock.fastForward(5100);
+    await click("A different " + level);
+    for (const n of notes) await visible(n);
+  };
+  await locate(
+    [
+      ["", "nl", "Europe"],
+      ["Frankfurt", "de", "Europe"],
+      ["", "fi", "Europe"],
+      ["Tokyo", "jp", "Asia"],
+    ],
+    "city",
+    ["Not all of your exits have a city defined: 2 of 4 are missing one."],
+  );
+  await locate(
+    [
+      ["", "de", "Europe"],
+      ["", "de", "Europe"],
+      ["", "de", "Europe"],
+      ["", "de", "Europe"],
+    ],
+    "city",
+    [
+      "None of your exits have a city defined.",
+      "Any exit may follow any other.",
+    ],
+  );
+  await locate(
+    [
+      ["Berlin", "de", "Europe"],
+      ["Munich", "de", "Europe"],
+      ["Lab", "xx", null],
+      ["Paris", "", null],
+    ],
+    "continent",
+    [
+      "Not all of your exits have a country defined: 1 of 4 is missing one.",
+      "Some of your exits have a country code with no known continent: 1 of 4.",
+      "All of your exits are on one continent. A different country is used instead.",
+    ],
+  );
+  await locate(
+    [
+      ["Berlin", "de", "Europe"],
+      ["Munich", "de", "Europe"],
+      ["Hamburg", "de", "Europe"],
+      ["Cologne", "de", "Europe"],
+    ],
+    "country",
+    ["All of your exits are in one country. A different city is used instead."],
+  );
+  await locate(
+    [
+      ["", "", null],
+      ["", "", null],
+      ["", "", null],
+      ["", "", null],
+    ],
+    "country",
+    [
+      "None of your exits have a country defined.",
+      "Any exit may follow any other.",
+    ],
+  );
+  // A pool's notes speak of its own exits.
+  await click("New pool");
+  await poolName.press("Escape");
+  await tab("Selection");
+  await visible("None of the exits in this pool have a country defined.");
+  await click("New pool");
+  await poolName.press("Escape");
+  await tab("Selection");
+  await select("Location diversity");
+  await visible("Diversity needs at least two exits.");
+  await click("Discard");
+  data.exits = places;
+  await page.clock.fastForward(5100);
   for (const status of [200, 403]) {
     delay = true;
     const pending = page.waitForRequest("**/api/status");

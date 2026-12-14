@@ -1,5 +1,6 @@
 use crate::{
-    config::{Mode, Policy, Route, Tuning},
+    config::{Level, Mode, Policy, Prefer, Route, Select, Tuning},
+    places,
     protocol::Target,
     rules::{self, Matcher, Probe},
     worker::Backend,
@@ -51,6 +52,13 @@ pub struct Worker {
     pub checks: u64,
     pub history: VecDeque<(u64, bool)>,
     pub warm: bool,
+    // Smoothed Mbps from download tests, kept while the exit is cold.
+    pub speed: Option<f64>,
+    // When the last download test ended, passed or not.
+    pub tested: Option<u64>,
+    // Turn-based round robin's position: the exit with the lowest goes next.
+    #[serde(skip)]
+    pub pass: f64,
     #[serde(skip)]
     pub last: Option<Instant>,
     // When this exit last went cold after failing. It is warmed again after the others.
@@ -84,6 +92,9 @@ impl Worker {
             checks: 0,
             history: VecDeque::new(),
             warm: false,
+            speed: None,
+            tested: None,
+            pass: 0.,
             last: None,
             cooled: None,
             since: None,
@@ -122,6 +133,15 @@ pub struct Group {
     last: Option<usize>,
     // Failover's active exit. Retries and overflow do not move it, only a failure.
     pub current: Option<usize>,
+    // Turn-based round robin's virtual time. New exits start here.
+    clock: f64,
+}
+// One round of preference. Selection tries each in turn, then any usable exit.
+#[derive(Clone, Copy)]
+enum Tier {
+    Apart(Level),
+    Floor(f64),
+    Any,
 }
 #[derive(Clone)]
 pub struct Pool {
@@ -200,7 +220,9 @@ impl Pool {
             self.hits = vec![0; p.rules.len() + 1];
         }
         // Turning handover off, or disabling the exit, lets a standby tunnel drain now.
+        // Turns start again with the groups' clocks, so a new exit cannot take every pick.
         for w in &mut self.workers {
+            w.pass = 0.;
             if !p.tuning.handover || p.disabled.contains(&w.id) {
                 w.standby.take().iter().for_each(|b| b.release())
             }
@@ -216,6 +238,7 @@ impl Pool {
                 members: p.order.iter().map(|id| self.index(id)).collect(),
                 last: None,
                 current: None,
+                clock: 0.,
             }]
         } else {
             p.pools
@@ -229,6 +252,7 @@ impl Pool {
                     members: d.exits.iter().map(|id| self.index(id)).collect(),
                     last: None,
                     current: None,
+                    clock: 0.,
                 })
                 .collect()
         };
@@ -519,12 +543,16 @@ impl Pool {
             .copied()
             .filter(|&i| !self.workers[i].warm)
             .collect();
+        let t = self.tuning_of(g).clone();
+        // Speed selection starts the fastest exits it has measured first.
+        if t.select == Select::Speed {
+            cold.sort_by(|&a, &b| self.fast(b).total_cmp(&self.fast(a)));
+        }
         // Never-failed exits first, in priority order, then the longest-cooled ones.
         cold.sort_by_key(|&i| self.workers[i].cooled);
-        let mut cold = cold.into_iter();
         let mut started = vec![];
-        while good(self) < limit {
-            let Some(i) = cold.next() else { break };
+        while good(self) < limit && !cold.is_empty() {
+            let i = cold.remove(self.spaced(&t, &cold, &enabled));
             self.heat(i, true);
             started.push(i);
         }
@@ -563,6 +591,32 @@ impl Pool {
             );
         }
     }
+    // Which cold exit to start next. Diversity prefers one apart from every
+    // usable warm exit, at the chosen level or else a finer one.
+    fn spaced(&self, t: &Tuning, cold: &[usize], enabled: &[usize]) -> usize {
+        if t.select != Select::Spread {
+            return 0;
+        }
+        let warm: Vec<usize> = enabled
+            .iter()
+            .copied()
+            .filter(|&i| self.workers[i].warm && !self.failed(i))
+            .collect();
+        Self::levels(t.spread)
+            .find_map(|level| {
+                cold.iter().position(|&c| {
+                    warm.iter()
+                        .all(|&w| places::apart(&self.workers[c], &self.workers[w], level))
+                })
+            })
+            .unwrap_or(0)
+    }
+    // Diversity levels to try, the chosen one first, then finer ones.
+    fn levels(spread: Level) -> impl Iterator<Item = Level> {
+        [Level::Continent, Level::Country, Level::City]
+            .into_iter()
+            .filter(move |l| *l <= spread)
+    }
     fn tuning_of(&self, g: usize) -> &Tuning {
         self.groups[g]
             .tuning
@@ -599,6 +653,11 @@ impl Pool {
                 self.event(Some(next), "Routing", reason);
             }
             self.groups[g].last = Some(next);
+            if self.tuning_of(g).select != Select::Order {
+                let start = self.workers[next].pass.max(self.groups[g].clock);
+                self.workers[next].pass = start + 1. / self.weight(g, next);
+                self.groups[g].clock = start;
+            }
         }
         Some(next)
     }
@@ -631,39 +690,145 @@ impl Pool {
                         .any(|c| c.eq_ignore_ascii_case(&self.workers[i].country))
             })
             .collect();
-        match self.mode(g) {
-            Mode::RoundRobin => {
-                let pos = order
-                    .iter()
-                    .position(|i| Some(*i) == group.last)
-                    .map_or(0, |p| p + 1);
-                order
-                    .iter()
-                    .cycle()
-                    .skip(pos)
-                    .take(order.len())
-                    .copied()
-                    .find(|&i| eligible(i))
+        let (mode, t) = (self.mode(g), self.tuning_of(g));
+        // Stay on the active exit until it fails. Never move back on our own.
+        if mode == Mode::Failover
+            && let Some(i) = group.current.filter(|&i| order.contains(&i) && eligible(i))
+        {
+            return Some(i);
+        }
+        // Diversity is measured from the exit that failed, or else the last one used.
+        let from = group
+            .current
+            .filter(|_| mode == Mode::Failover)
+            .or(group.last);
+        Self::tiers(t, from).into_iter().find_map(|tier| {
+            let usable = order
+                .iter()
+                .copied()
+                .filter(|&i| eligible(i) && self.prefers(tier, from, i));
+            self.among(g, usable.collect())
+        })
+    }
+    // Preferences to try in turn. Each falls back to the next, and finally to
+    // any usable exit, so a preference never refuses a connection.
+    fn tiers(t: &Tuning, from: Option<usize>) -> Vec<Tier> {
+        let mut tiers = vec![];
+        if t.select == Select::Spread && from.is_some() {
+            tiers.extend(Self::levels(t.spread).map(Tier::Apart));
+        }
+        if t.select == Select::Speed && t.speed.floor > 0 {
+            tiers.push(Tier::Floor(t.speed.floor as f64));
+        }
+        tiers.push(Tier::Any);
+        tiers
+    }
+    fn prefers(&self, tier: Tier, from: Option<usize>, i: usize) -> bool {
+        match tier {
+            Tier::Apart(level) => {
+                from.is_some_and(|f| places::apart(&self.workers[i], &self.workers[f], level))
             }
-            // Stay on the active exit until it fails. Never move back on our own.
-            Mode::Failover => group
-                .current
-                .filter(|&i| order.contains(&i) && eligible(i))
-                .or_else(|| order.iter().copied().find(|&i| eligible(i))),
+            Tier::Floor(mbps) => self.workers[i].speed.is_none_or(|s| s >= mbps),
+            Tier::Any => true,
+        }
+    }
+    // Measured speed for ranking. Untested exits rank after tested ones.
+    fn fast(&self, i: usize) -> f64 {
+        self.workers[i].speed.unwrap_or(-1.)
+    }
+    // An exit's share under weighted speed. Untested exits get the pool's average.
+    fn weight(&self, g: usize, i: usize) -> f64 {
+        if self.tuning_of(g).select != Select::Speed {
+            return 1.;
+        }
+        let known: Vec<f64> = self.groups[g]
+            .members
+            .iter()
+            .filter_map(|&m| self.workers[m].speed)
+            .collect();
+        let average = if known.is_empty() {
+            1.
+        } else {
+            known.iter().sum::<f64>() / known.len() as f64
+        };
+        self.workers[i].speed.unwrap_or(average).max(0.1)
+    }
+    // The strategy's choice among usable exits, in pool order.
+    fn among(&self, g: usize, usable: Vec<usize>) -> Option<usize> {
+        let group = &self.groups[g];
+        let (mode, t) = (self.mode(g), self.tuning_of(g));
+        let speed = t.select == Select::Speed;
+        let first = usable.first().copied();
+        if speed && (mode == Mode::Failover || t.speed.prefer == Prefer::Fastest) {
+            // The first of the fastest, so ties keep the configured order.
+            return usable.iter().copied().fold(first, |best, i| {
+                best.filter(|&b| self.fast(b) >= self.fast(i)).or(Some(i))
+            });
+        }
+        match mode {
+            Mode::Failover => first,
+            // Turn-based round robin: the exit whose turn comes first. Without
+            // weights that is the least recently used, so a preference cannot
+            // starve an exit. With speed, faster exits come round more often.
+            Mode::RoundRobin if t.select != Select::Order => usable
+                .iter()
+                .copied()
+                .min_by(|&a, &b| self.due(g, a).total_cmp(&self.due(g, b))),
+            // The next usable exit after the last one in pool order, wrapping around.
+            Mode::RoundRobin => {
+                let at = |i: usize| group.members.iter().position(|&m| m == i);
+                let last = group.last.and_then(at);
+                usable.iter().copied().find(|&i| at(i) > last).or(first)
+            }
+            Mode::Random if speed => {
+                let total: f64 = usable.iter().map(|&i| self.weight(g, i)).sum();
+                let mut left = rand::rng().random_range(0. ..=total);
+                usable
+                    .iter()
+                    .copied()
+                    .find(|&i| {
+                        left -= self.weight(g, i);
+                        left <= 0.
+                    })
+                    .or(usable.last().copied())
+            }
             Mode::Random => {
                 let mut rng = rand::rng();
                 let mut selected = None;
                 let mut n = 0;
-                for &i in &order {
-                    if Some(i) != group.last && eligible(i) {
+                for &i in &usable {
+                    if Some(i) != group.last {
                         n += 1;
                         if rng.random_range(0..n) == 0 {
                             selected = Some(i)
                         }
                     }
                 }
-                selected.or_else(|| group.last.filter(|&i| order.contains(&i) && eligible(i)))
+                selected.or_else(|| group.last.filter(|i| usable.contains(i)))
             }
+        }
+    }
+    fn due(&self, g: usize, i: usize) -> f64 {
+        self.workers[i].pass.max(self.groups[g].clock)
+    }
+    // The download test an exit is due for, if its pool selects by speed.
+    pub fn speed_test(&self, i: usize) -> Option<crate::config::Speed> {
+        let t = self.tuning(i);
+        let due = self.workers[i]
+            .tested
+            .is_none_or(|at| now() >= at.saturating_add(t.speed.every));
+        (t.select == Select::Speed && self.routable(i) && due).then(|| t.speed.clone())
+    }
+    pub fn measured(&mut self, i: usize, outcome: Result<f64>) {
+        let w = &mut self.workers[i];
+        w.tested = Some(now());
+        let id = &w.id;
+        match outcome {
+            Ok(mbps) => {
+                w.speed = Some(w.speed.map_or(mbps, |s| (s + mbps) / 2.));
+                note(format_args!("Speed: {id}: {mbps:.1} Mbps"))
+            }
+            Err(e) => note(format_args!("Speed: {id}: test failed: {e:#}")),
         }
     }
     // How long a new session may live before it is closed so the client
