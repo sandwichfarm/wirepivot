@@ -2,6 +2,7 @@ use crate::{
     config::{self, Policy, Settings},
     endpoint,
     inventory::{self, Edit, Inventory, Saved},
+    mullvad::{Device, Mullvad},
     pool::{Health, Worker, now},
     protocol::equal,
 };
@@ -35,6 +36,7 @@ pub struct Control {
     file: PathBuf,
     write: AsyncMutex<()>,
     bad: Mutex<(Instant, u32)>,
+    mullvad: Option<Mullvad>,
 }
 type App = Arc<Control>;
 type Api = std::result::Result<Json<Value>, StatusCode>;
@@ -47,7 +49,9 @@ impl Control {
             token.len() >= 32 && token.len() <= 256 && token.bytes().all(|b| b.is_ascii_graphic()),
             "invalid admin token"
         );
+        let mullvad = Mullvad::new(&admin.mullvad_api, crate::worker::connector(&cfg)?)?;
         Ok(Arc::new(Control {
+            mullvad,
             current,
             token: format!("Bearer {token}"),
             host: admin.listen.to_string(),
@@ -191,6 +195,17 @@ async fn status(State(app): State<App>) -> Json<Value> {
         Some(custom.clone())
     };
     let enabled = app.cfg.admin.as_ref().unwrap().web_exits;
+    // Exits that share a Mullvad key are one device. Name the group by its first exit.
+    let keys: Vec<_> = current
+        .web
+        .iter()
+        .filter(|e| e.managed)
+        .filter_map(|e| Some((e.id.as_str(), Device::from_profile(&e.secret)?.key)))
+        .collect();
+    let device = |id: &str| {
+        let key = &keys.iter().find(|(i, _)| *i == id)?.1;
+        keys.iter().find(|(_, k)| k == key).map(|(i, _)| *i)
+    };
     let workers: Vec<_> = p
         .workers
         .iter()
@@ -201,11 +216,13 @@ async fn status(State(app): State<App>) -> Json<Value> {
                 "worker":w, "state":p.state(i), "health":p.health(i),
                 "web_socks":entry.map(|e| &e.socks),
                 "has_credentials":entry.is_some_and(|e| !e.managed && !e.secret.is_empty()),
+                "mullvad_device":entry.and_then(|e| device(&e.id)),
             })
         })
         .collect();
     Json(json!({
         "web_exits":enabled, "wireproxy":app.cfg.wireproxy.is_some(),
+        "mullvad":app.mullvad.is_some(),
         "endpoint":effective, "listen":listen, "loopback":listen.ip().to_canonical().is_loopback(),
         "local_ips":ips, "automatic_endpoint":automatic, "client_endpoint":custom,
         "policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,
@@ -263,6 +280,95 @@ async fn edit_exit(
     tokio::spawn(async move { app.edit(data.revision, data.change).await })
         .await
         .unwrap()
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MullvadAccount {
+    account: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MullvadPick {
+    id: String,
+    city: String,
+    country: String,
+    pubkey: String,
+    ipv4: String,
+}
+// Either an account number registers a new device, or `from` reuses the
+// WireGuard key of an existing Mullvad exit and needs no account at all.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MullvadImport {
+    revision: u64,
+    account: Option<String>,
+    from: Option<String>,
+    exits: Vec<MullvadPick>,
+}
+fn mullvad_api(app: &App) -> Result<&Mullvad, StatusCode> {
+    app.mullvad.as_ref().ok_or(StatusCode::NOT_FOUND)
+}
+// Account numbers are dropped with the request. Nothing here keeps or logs them.
+async fn mullvad_account(
+    State(app): State<App>,
+    body: Result<Json<MullvadAccount>, axum::extract::rejection::JsonRejection>,
+) -> Api {
+    let Json(data) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    mullvad_api(&app)?.account(&data.account).await.map(Json)
+}
+async fn mullvad_import(
+    State(app): State<App>,
+    body: Result<Json<MullvadImport>, axum::extract::rejection::JsonRejection>,
+) -> Api {
+    let Json(data) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Finish even if the browser disconnects, so a registered device is
+    // either used or removed again. Its private key exists nowhere else.
+    tokio::spawn(import_mullvad(app, data)).await.unwrap()
+}
+async fn import_mullvad(app: App, data: MullvadImport) -> Api {
+    let api = mullvad_api(&app)?;
+    let (device, registered) = match (&data.account, &data.from) {
+        (None, Some(from)) => {
+            let current = app.current.borrow().clone();
+            let entry = current.web.iter().find(|e| &e.id == from && e.managed);
+            let device = entry.and_then(|e| Device::from_profile(&e.secret));
+            (device.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?, None)
+        }
+        (Some(account), None) => {
+            if data.exits.is_empty() {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            let (device, registration) = api.register(account).await?;
+            (device, Some(registration))
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let exits = data
+        .exits
+        .into_iter()
+        .map(|p| {
+            Ok(inventory::Definition {
+                secret: device.profile(&p.pubkey, &p.ipv4)?,
+                id: p.id,
+                city: p.city,
+                country: p.country,
+                socks: String::new(),
+                managed: true,
+            })
+        })
+        .collect::<Result<Vec<_>>>();
+    let result = match exits {
+        Ok(exits) => app.edit(data.revision, Edit::Import { exits }).await,
+        Err(_) => Err(StatusCode::UNPROCESSABLE_ENTITY),
+    };
+    match (result, registered) {
+        (Ok(_), device) => Ok(Json(json!({"ok":true, "device":device.map(|d| d.name)}))),
+        (Err(code), Some(device)) => {
+            api.remove(&device).await;
+            Err(code)
+        }
+        (Err(code), None) => Err(code),
+    }
 }
 pub fn routes(app: App) -> Router {
     Router::new()
@@ -328,6 +434,13 @@ pub fn routes(app: App) -> Router {
         )
         .route("/api/change", post(change))
         .route(
+            "/api/mullvad/relays",
+            get(
+                |State(app): State<App>| async move { mullvad_api(&app)?.relays().await.map(Json) },
+            ),
+        )
+        .route("/api/mullvad/account", post(mullvad_account))
+        .route(
             "/api/policy",
             post(|State(app): State<App>, Json(p): Json<Policy>| async move {
                 // Let the disk and memory update finish even if the browser disconnects.
@@ -340,6 +453,10 @@ pub fn routes(app: App) -> Router {
         .route(
             "/api/exits",
             post(edit_exit).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/api/mullvad/import",
+            post(mullvad_import).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .layer(from_fn_with_state(app.clone(), authorize))
         .with_state(app)

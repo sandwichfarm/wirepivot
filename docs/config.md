@@ -28,6 +28,8 @@ export WIREPIVOT_EXITS='[{"id":"local","socks":"127.0.0.1:12001","auth_file":"/e
 
 With the [admin console](./admin.md#manage-exits) enabled, `[admin].web_exits` defaults to true. The optional `WIREPIVOT_WEB_EXITS` override accepts `true` or `false`. It never enables the console itself. At least one startup exit is required when the console or web editing is disabled.
 
+The console's [Mullvad relay browser](./admin.md#add-mullvad-relays) calls `https://api.mullvad.net` from the gateway. Set `mullvad_api = ""` under `[admin]` to turn it off. Another `https://` origin may be set for testing. It is trusted through the system roots and `probe_ca`.
+
 The combined pool supports up to 128 exits. Each needs a unique **id** of up to 48 ASCII letters, numbers, underscores or hyphens and a unique **socks** address with port. The optional **city** and **country** labels are for display. Worker addresses can use service names in external mode.
 
 A managed worker requires **wg_config** and a loopback SOCKS address. Wirepivot generates independent credentials in an owner-only temporary wrapper for each worker. For external SOCKS5 workers, omit **auth_file** to connect without authentication. Set it to an owner-only file containing `username:password` when the proxy requires authentication. Wirepivot only offers the configured method. Passwords must contain 12–255 printable ASCII characters without spaces. Proxy and admin secrets are separate.

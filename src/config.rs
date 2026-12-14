@@ -44,9 +44,15 @@ pub struct Admin {
     pub state_file: PathBuf,
     #[serde(default = "enabled")]
     pub web_exits: bool,
+    /// Mullvad API origin for the console's relay browser. Empty turns it off.
+    #[serde(default = "mullvad_api")]
+    pub mullvad_api: String,
 }
 fn enabled() -> bool {
     true
+}
+fn mullvad_api() -> String {
+    crate::mullvad::DEFAULT_API.to_owned()
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

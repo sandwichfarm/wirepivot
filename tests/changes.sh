@@ -13,6 +13,7 @@ expect 'admin=false rust=true' tests/tunnels.py
 expect 'admin=true rust=false' admin/Console.vue
 expect 'admin=true rust=false' admin/ui.css tests/fixture.mjs
 expect 'admin=true rust=false' admin/wg.js tests/wg.test.mjs tests/zip.mjs
+expect 'admin=true rust=false' admin/mullvad.js tests/mullvad.test.mjs tests/relays.mjs
 expect 'admin=true rust=true' admin/dist/app.js
 expect 'admin=true rust=true' tests/console.mjs
 expect 'admin=true rust=true' .github/workflows/gateway.yml
