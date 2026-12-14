@@ -86,10 +86,20 @@ Edit the rotation strategy and its schedule, the warm pool, rotation order, enab
 
 **Pools** lists the pools, or one _All exits_ group when there are none. The selected pool has tabs for Rotation, Warm pool, Health checks and Exits, and the chosen tab stays open as you switch pools. Creating the first pool moves every exit into it and makes it the default route. Each pool has its own strategy, warm limit, health thresholds and probe targets, and its member order. Without pools, health checks are the gateway's settings under Configuration → Health & limits. Move an exit between pools from its row on the Exits tab. A pool can be deleted once it is empty and no rule uses it. **Rules** edits the ordered rule list and the default route, shows how many connections each rule matched since it last changed, and tests where a destination would go under the draft without sending anything.
 
+## Clients
+
+**Clients** lists each address that has connected since the gateway started, with open sessions first and then the most recently seen. Each row shows the open sessions or when the client was last seen. It also shows connections, blocked connections, bytes relayed, the rule that routed its latest connection, and the draft rules that name it. Counts are kept in memory and start again when the gateway restarts. The gateway forgets the least recently seen idle client once it knows 512.
+
+The proxy has one shared credential, so the gateway can tell clients apart only by address. Clients behind NAT, or in containers that reach the gateway through a bridge, share one address.
+
+Select the pencil to label an address, such as `laptop`. Labels are saved to the admin state file at once, outside the policy revision, and a labelled client stays listed after a restart. Clear the name and save to remove a label. Names are up to 32 characters and unique. Select **Rule** to start a rule that matches that client. In the rule editor, **Known clients** adds a client's address in one click, whether or not it has a label. Rules always store addresses. A label only changes how the address is shown, so renaming or removing one never changes routing.
+
 A persisted policy takes precedence over startup policy and tuning. Existing order and disabled settings follow exit IDs. New IDs go at the end. Keep at least one enabled exit when the pool is nonempty.
 
 ## Health and API
 
-GET /readyz returns 200 when at least one enabled exit is healthy, otherwise 503. It is local and does not require a token. GET /api/status, POST /api/change, POST /api/exits, POST /api/endpoint, POST /api/policy and POST /api/route require a bearer token. Mutations use JSON. Do not publish this port. Activity includes the most recent 128 state transitions and administration events, without request destinations.
+GET /readyz returns 200 when at least one enabled exit is healthy, otherwise 503. It is local and does not require a token. GET /api/status, POST /api/change, POST /api/exits, POST /api/endpoint, POST /api/clients, POST /api/policy and POST /api/route require a bearer token. Mutations use JSON. Do not publish this port. Activity includes the most recent 128 state transitions and administration events, without request destinations.
 
 `GET /api/status` returns the effective `endpoint`, the configured override `client_endpoint`, the `automatic_endpoint`, `listen`, `loopback` and `local_ips`. The automatic and effective addresses can be null when a choice is required. Send `{"previous":"","value":"proxy.example.org:3128"}` to `POST /api/endpoint` with the last observed override as `previous`. An empty `value` restores automatic selection. A concurrent change returns 409.
+
+`clients` in the status lists each client's `address`, label `name`, open `sessions`, `connections`, `blocked`, `bytes`, `first` and `last` seen (Unix seconds, 0 if not seen since start), and the `route` rule name of its latest connection (empty for the default route). Send `{"address":"10.0.0.5","name":"laptop"}` to `POST /api/clients` to set a label, or an empty `name` to remove it. An invalid or duplicate name returns 422.

@@ -278,7 +278,7 @@ fn tuning(t: &Tuning) -> Result<()> {
     );
     Ok(())
 }
-fn label(s: &str, max: usize) -> bool {
+pub(crate) fn label(s: &str, max: usize) -> bool {
     (1..=max).contains(&s.len()) && s.trim() == s && !s.chars().any(char::is_control)
 }
 impl Policy {
@@ -429,9 +429,14 @@ pub fn auth(path: &Path) -> Result<String> {
     );
     Ok(auth)
 }
+// CIDRs, or single addresses.
 pub fn networks(list: &[String]) -> Result<Vec<IpNet>> {
     list.iter()
-        .map(|s| s.parse().context("invalid CIDR"))
+        .map(|s| {
+            s.parse()
+                .or_else(|_| s.parse::<std::net::IpAddr>().map(IpNet::from))
+                .context("invalid CIDR")
+        })
         .collect()
 }
 pub fn probe(s: &str) -> Result<Uri> {

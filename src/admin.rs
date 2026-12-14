@@ -1,4 +1,5 @@
 use crate::{
+    clients,
     config::{self, Policy, Settings},
     endpoint,
     inventory::{self, Edit, Inventory, Saved},
@@ -111,6 +112,19 @@ impl Control {
         *current.client_endpoint.lock().unwrap() = change.value;
         Ok(Json(json!({"ok":true})))
     }
+    async fn label(&self, change: LabelChange) -> Api {
+        let _guard = self.write.lock().await;
+        let current = self.current.borrow().clone();
+        let labels = current.client_labels.lock().unwrap().clone();
+        let labels = clients::relabel(labels, change.address, &change.name)
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let policy = current.service.pool.lock().unwrap().policy.clone();
+        let mut data = current.saved(policy);
+        data.client_labels = labels.clone();
+        self.save(data).await?;
+        *current.client_labels.lock().unwrap() = labels;
+        Ok(Json(json!({"ok":true})))
+    }
     async fn update(&self, mut policy: Policy) -> Api {
         let _guard = self.write.lock().await;
         let current = self.current.borrow().clone();
@@ -189,6 +203,8 @@ async fn status(State(app): State<App>) -> Json<Value> {
     let current = app.current.borrow().clone();
     let p = current.service.pool.lock().unwrap().clone();
     let custom = current.client_endpoint.lock().unwrap().clone();
+    let labels = current.client_labels.lock().unwrap().clone();
+    let seen = current.service.clients.list(&labels);
     let effective = if custom.is_empty() {
         automatic.map(|a| a.to_string())
     } else {
@@ -229,7 +245,7 @@ async fn status(State(app): State<App>) -> Json<Value> {
         "policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,
         "uptime":p.started.elapsed().as_secs(),"mbps":p.throughput,"now":now(),
         "active":p.active().iter().map(|&i| &p.workers[i].id).collect::<Vec<_>>(),
-        "hits":p.hits
+        "hits":p.hits, "clients":seen
     }))
 }
 #[derive(Deserialize)]
@@ -300,6 +316,13 @@ async fn route(State(app): State<App>, Json(t): Json<RouteTest>) -> Api {
 struct EndpointChange {
     previous: String,
     value: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabelChange {
+    address: std::net::IpAddr,
+    // Empty removes the label.
+    name: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -470,6 +493,16 @@ pub fn routes(app: App) -> Router {
             ),
         )
         .route("/api/change", post(change))
+        .route(
+            "/api/clients",
+            post(
+                |State(app): State<App>, Json(change): Json<LabelChange>| async move {
+                    tokio::spawn(async move { app.label(change).await })
+                        .await
+                        .unwrap()
+                },
+            ),
+        )
         .route("/api/route", post(route))
         .route(
             "/api/mullvad/relays",

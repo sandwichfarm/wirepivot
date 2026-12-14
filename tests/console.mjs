@@ -73,7 +73,14 @@ try {
   await click("Routing");
   await visible("Resumed");
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const name of ["Exits", "Pools", "Rules", "Configuration", "Overview"]) {
+  for (const name of [
+    "Exits",
+    "Pools",
+    "Rules",
+    "Clients",
+    "Configuration",
+    "Overview",
+  ]) {
     await page.locator("nav").getByText(name).click();
     assert.equal(
       await page.evaluate(() => document.documentElement.scrollWidth),

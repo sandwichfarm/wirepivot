@@ -42,7 +42,7 @@ A rule matches when every condition it sets matches:
 | --- | --- |
 | hosts | `example.com` (that name only), `*.example.com` (its subdomains, not the name itself), an IP address or a CIDR |
 | ports | `443` or a range such as `9100-9199` |
-| clients | The client's address, as CIDRs |
+| clients | The client's address, as an IP address or a CIDR. The console's Clients page lists the addresses it has seen. |
 
 An empty condition matches anything. Name patterns only see names the client sends. A client that resolves names itself sends IP addresses, which only IP and CIDR patterns match. A rule that targets a pool can also narrow it to exits in some countries.
 

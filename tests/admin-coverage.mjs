@@ -209,6 +209,10 @@ await page.route("**/*", async (route) => {
     data.client_endpoint = value;
     data.endpoint = value || data.automatic_endpoint;
   }
+  if (path === "/api/clients") {
+    const { address, name } = request.postDataJSON();
+    data.clients.find((c) => c.address === address).name = name;
+  }
   if (path === "/api/policy") {
     data.policy = request.postDataJSON();
     data.policy.revision++;
@@ -628,7 +632,55 @@ try {
   routeResult = null;
   await click("Test");
   await page.locator(".verdict", { hasText: "Clearnet" }).waitFor();
+  // Clients are labelled at once, and a rule can start from one.
+  data.clients.push({
+    address: "2001:db8::7",
+    name: "",
+    sessions: 0,
+    connections: 2,
+    blocked: 1,
+    bytes: 900,
+    first: data.now - 100,
+    last: data.now - 30,
+    route: "Onion",
+  });
+  await click("Edit Onion");
+  await chip("Clients", "10.20.0.31");
+  await chip("Clients", "2001:db8::/32");
+  await page.locator(".chips code.named", { hasText: "laptop" }).waitFor();
+  await click("Match client 10.20.0.14");
+  await click("Done");
+  await page.clock.fastForward(5100);
+  await click("Clients");
+  await visible("2 active · 5 known");
+  await visible("Just now");
+  await visible("4m ago");
+  await click("Label 10.20.0.52");
+  const clientLabel = page.getByLabel("Client label");
+  await clientLabel.fill("printer");
+  await clientLabel.press("Escape");
+  await click("Label 10.20.0.52");
+  await clientLabel.fill("printer ");
+  nextError = 422;
+  await click("Save");
+  await visible("Use a label of up to 32 characters");
+  await click("Save");
+  await visible("10.20.0.52 is now labelled printer.");
+  await click("Label 10.20.0.52");
+  await clientLabel.fill("");
+  await click("Save");
+  await visible("Removed the label from 10.20.0.52.");
+  await click("Label 10.20.0.9");
+  await click("Cancel");
+  await click("Add a rule for 2001:db8::7");
+  assert.equal(await ruleName.inputValue(), "2001:db8::7");
+  await click("Cancel");
+  await click("Clients");
+  await click("Add a rule for 10.20.0.9");
+  assert.equal(await ruleName.inputValue(), "phone");
+  await click("Cancel");
   await click("Review changes");
+  await visible("laptop (10.20.0.31)");
   for (const t of [
     "New pool Clearnet",
     "New pool Tor exits",

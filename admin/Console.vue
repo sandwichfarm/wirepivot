@@ -55,6 +55,7 @@ import {
   CornerDownRight,
   Globe,
   Route,
+  Users,
 } from "lucide-vue-next";
 const page = ref("Overview");
 const tabs = [
@@ -62,6 +63,7 @@ const tabs = [
   ["Exits", Network],
   ["Pools", Layers],
   ["Rules", Route],
+  ["Clients", Users],
   ["Configuration", SlidersHorizontal],
   ["Activity", ScrollText],
 ];
@@ -596,6 +598,8 @@ async function request(path, data) {
     throw Error(
       "Check the destination, port and client IP, and the problems listed below.",
     );
+  if (path === "clients" && r.status === 422)
+    throw Error("Use a label of up to 32 characters that no other client has.");
   if (path === "endpoint" && r.status === 422)
     throw Error(
       "Enter a hostname or IP and port, such as proxy.example.org:1080.",
@@ -668,6 +672,7 @@ async function sync(action, body) {
 onUnmounted(() => clearInterval(timer));
 function go(name) {
   endpointDraft.value = null;
+  labelling.value = null;
   editor.value = null;
   importing.value = placing.value = null;
   browsing.value = false;
@@ -779,7 +784,7 @@ function ruleLine(r) {
   const where = [
     r.hosts.join(", "),
     r.ports.length ? "port " + r.ports.join(", ") : "",
-    r.clients.length ? "client " + r.clients.join(", ") : "",
+    r.clients.length ? "client " + r.clients.map(clientLabel).join(", ") : "",
   ].filter(Boolean);
   return (
     r.name +
@@ -1040,6 +1045,66 @@ function hits(r) {
   );
   return k < 0 ? "—" : decimal(snapshot.value.hits[k]);
 }
+// Clients the gateway has seen or labelled, open sessions first.
+const clients = computed(() => snapshot.value.clients);
+const clientNames = computed(() =>
+  Object.fromEntries(clients.value.map((c) => [c.address, c.name])),
+);
+const activeClients = computed(() => clients.value.filter((c) => c.sessions));
+const v4 = (ip) => ip.split(".").reduce((n, x) => n * 256 + Number(x), 0);
+// Whether a rule's client pattern takes in this address. IPv6 networks match
+// only their exact address here; the gateway applies the full CIDR.
+function covers(net, ip) {
+  const [base, bits] = net.split("/");
+  if (!bits || !base.includes(".") || !ip.includes(".")) return base === ip;
+  const size = 2 ** (32 - Number(bits));
+  return Math.floor(v4(base) / size) === Math.floor(v4(ip) / size);
+}
+const clientRules = (c) =>
+  draft.value.rules.filter((r) => r.clients.some((n) => covers(n, c.address)));
+const clientLabel = (h) =>
+  clientNames.value[h] ? clientNames.value[h] + " (" + h + ")" : h;
+function ago(t) {
+  const s = snapshot.value.now - t;
+  if (s < 60) return "Just now";
+  const [unit, n] = steps.find(([, n]) => s >= n);
+  return Math.floor(s / n) + unit + " ago";
+}
+function size(n) {
+  const i = Math.min(4, Math.floor(Math.log10(Math.max(n, 1)) / 3));
+  return (
+    (n / 1000 ** i).toFixed(i ? 1 : 0) + " " + ["B", "kB", "MB", "GB", "TB"][i]
+  );
+}
+const labelling = ref(null);
+function editLabel(c) {
+  labelling.value = { address: c.address, name: c.name };
+}
+async function saveLabel() {
+  const address = labelling.value.address,
+    name = labelling.value.name.trim();
+  if (await sync("clients", { address, name })) {
+    labelling.value = null;
+    notice.value = name
+      ? address + " is now labelled " + name + "."
+      : "Removed the label from " + address + ".";
+  }
+}
+// A new rule that matches one client, ready for a destination and target.
+function ruleFor(c) {
+  go("Rules");
+  editRule(-1);
+  Object.assign(ruleEdit.value.rule, {
+    name: c.name || c.address,
+    clients: [c.address],
+  });
+}
+// Known clients the rule being edited does not name yet.
+const pickable = computed(() =>
+  clients.value
+    .filter((c) => !ruleEdit.value.rule.clients.includes(c.address))
+    .slice(0, 8),
+);
 const targets = [
   ["pool", Layers, "A pool", "Rotate inside a group of exits"],
   ["exit", Server, "One exit", "Pin to a single exit"],
@@ -1398,9 +1463,11 @@ async function copy() {
                   ? "Group exits and choose how each group rotates, warms up and checks its health."
                   : page === "Rules"
                     ? "Send each destination to a pool, a single exit or nowhere. The first matching rule wins."
-                    : page === "Configuration"
-                      ? "Changes apply to new connections. Existing streams keep their exit."
-                      : "Recent health checks, routing decisions and configuration changes."
+                    : page === "Clients"
+                      ? "Who connects through the gateway, active clients first. Label an address to find it in rules."
+                      : page === "Configuration"
+                        ? "Changes apply to new connections. Existing streams keep their exit."
+                        : "Recent health checks, routing decisions and configuration changes."
             }}
           </p>
         </div>
@@ -2853,9 +2920,25 @@ async function copy() {
                 ><Chips
                   v-model="ruleEdit.rule.clients"
                   :max="16"
+                  :names="clientNames"
                   label="Clients"
                   placeholder="Any client, or 10.0.0.0/8"
               /></label>
+            </div>
+            <div class="known" v-if="pickable.length">
+              <span>Known clients</span>
+              <button
+                type="button"
+                class="plain"
+                v-for="c in pickable"
+                :key="c.address"
+                :aria-label="'Match client ' + c.address"
+                @click="ruleEdit.rule.clients.push(c.address)"
+              >
+                <i v-if="c.sessions" class="live" /><Plus />{{
+                  c.name || c.address
+                }}<small v-if="c.name">{{ c.address }}</small>
+              </button>
             </div>
             <h3><span class="st">2</span>Send to</h3>
             <div class="targets">
@@ -3024,7 +3107,12 @@ async function copy() {
                         ><code v-for="h in r.ports">{{ h }}</code></template
                       ><template v-if="r.clients.length"
                         ><span class="k">client</span
-                        ><code v-for="h in r.clients">{{ h }}</code></template
+                        ><code
+                          v-for="h in r.clients"
+                          :title="h"
+                          :class="{ named: clientNames[h] }"
+                          >{{ clientNames[h] || h }}</code
+                        ></template
                       ><span
                         class="k"
                         v-if="
@@ -3329,6 +3417,106 @@ async function copy() {
             }}
             <ArrowRight />
           </button>
+        </div>
+      </template>
+      <template v-if="page === 'Clients'">
+        <section class="panel clients" v-if="clients.length">
+          <div class="heading">
+            <h2>Clients</h2>
+            <span class="sub"
+              >{{ activeClients.length }} active ·
+              {{ clients.length }} known</span
+            >
+          </div>
+          <div class="client head">
+            <span>Client</span><span>Status</span
+            ><span class="count">Connections</span
+            ><span class="count">Traffic</span><span>Last routed by</span
+            ><span>Named in rules</span><span />
+          </div>
+          <div
+            class="client"
+            v-for="c in clients"
+            :key="c.address"
+            :class="{ idle: !c.sessions }"
+          >
+            <form
+              v-if="labelling?.address === c.address"
+              class="who labelform"
+              @submit.prevent="saveLabel"
+            >
+              <input
+                v-model="labelling.name"
+                v-focus
+                maxlength="32"
+                aria-label="Client label"
+                placeholder="Label, such as laptop"
+                @keydown.esc="labelling = null"
+              /><button class="primary">Save</button
+              ><button type="button" @click="labelling = null">Cancel</button>
+            </form>
+            <span class="who" v-else
+              ><b v-if="c.name">{{ c.name }}</b
+              ><small v-else>No label</small><code>{{ c.address }}</code></span
+            >
+            <span class="state"
+              ><span class="badge" :class="c.sessions ? 'Ready' : 'Cold'"
+                ><i />{{
+                  c.sessions ? "Active" : c.last ? "Idle" : "Not seen"
+                }}</span
+              ><small>{{
+                c.sessions
+                  ? c.sessions + " open"
+                  : c.last
+                    ? ago(c.last)
+                    : "Since the gateway started"
+              }}</small></span
+            >
+            <span class="count"
+              >{{ decimal(c.connections)
+              }}<small v-if="c.blocked"
+                >{{ decimal(c.blocked) }} blocked</small
+              ></span
+            >
+            <span class="count">{{ size(c.bytes) }}</span>
+            <span class="route">{{
+              c.connections ? c.route || "Default route" : "—"
+            }}</span>
+            <span class="pats"
+              ><code class="named" v-for="r in clientRules(c)">{{
+                r.name
+              }}</code
+              ><small v-if="!clientRules(c).length">None</small></span
+            >
+            <span class="acts">
+              <button
+                class="plain"
+                :aria-label="'Label ' + c.address"
+                @click="editLabel(c)"
+              >
+                <Pencil /></button
+              ><button
+                class="plain link"
+                :aria-label="'Add a rule for ' + c.address"
+                @click="ruleFor(c)"
+              >
+                <Plus />Rule
+              </button>
+            </span>
+          </div>
+        </section>
+        <section class="panel empty-pool" v-else>
+          <Users />
+          <h2>No clients yet</h2>
+          <p>
+            Each address that connects through
+            <code>{{ snapshot.endpoint || snapshot.listen }}</code> appears
+            here.
+          </p>
+        </section>
+        <div class="hint">
+          <Info />Counts start again when the gateway restarts, and labels are
+          kept. Clients behind NAT or a container bridge share one address.
         </div>
       </template>
       <template v-if="page === 'Activity'">
