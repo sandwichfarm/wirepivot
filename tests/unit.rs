@@ -21,6 +21,9 @@ fn pool(policy: Mode) -> Shared {
             policy,
             order,
             disabled: vec![],
+            pools: vec![],
+            rules: vec![],
+            default_route: Route::Default,
             tuning: Tuning {
                 min: 2,
                 max: 2,
@@ -79,7 +82,7 @@ async fn policies_and_expiration() {
     let mut policy = p.lock().unwrap().policy.clone();
     policy.policy = Mode::RoundRobin;
     p.lock().unwrap().install(policy.clone());
-    assert!(p.lock().unwrap().current.is_none());
+    assert!(p.lock().unwrap().active().is_empty());
     policy.policy = Mode::Failover;
     p.lock().unwrap().install(policy);
     assert_eq!(next(&p), 0);
@@ -816,13 +819,13 @@ fn reconfigure_keeps_surviving_choice() {
     policy.order.reverse();
     policy.revision += 1;
     p.reconfigure(workers.clone(), policy.clone());
-    assert_eq!(p.workers[p.current.unwrap()].id, "b");
+    assert_eq!(p.workers[p.active()[0]].id, "b");
     // A removed choice is forgotten.
     let keep: Vec<_> = workers.into_iter().filter(|w| w.id != "b").collect();
     policy.order.retain(|id| keep.iter().any(|w| &w.id == id));
     policy.disabled.clear();
     p.reconfigure(keep, policy);
-    assert!(p.current.is_none());
+    assert!(p.active().is_empty());
     // Workers that stop are removed without waiting for the failure limit.
     let generation = p.workers[0].generation;
     p.fail(0, generation, "worker stopped");
@@ -903,6 +906,9 @@ fn tuned(ids: &[&str], mode: Mode, tuning: Tuning, backends: bool) -> Shared {
         order,
         disabled: vec![],
         tuning,
+        pools: vec![],
+        rules: vec![],
+        default_route: Route::Default,
     };
     Arc::new(Mutex::new(Pool::new(policy, workers)))
 }
@@ -1253,6 +1259,537 @@ fn durations_and_older_settings() {
         let c: Settings = toml::from_str(&format!("{base}[tuning]\n{bad}")).unwrap();
         assert!(c.validate().is_err(), "{bad}");
     }
+}
+
+fn target(host: &str, port: u16) -> Target {
+    Target {
+        host: host.into(),
+        port,
+    }
+}
+fn rule(name: &str, hosts: &[&str], to: Route) -> Rule {
+    Rule {
+        name: name.into(),
+        off: false,
+        hosts: hosts.iter().map(|s| s.to_string()).collect(),
+        ports: vec![],
+        clients: vec![],
+        countries: vec![],
+        to,
+        fallback: false,
+    }
+}
+fn pool_def(name: &str, policy: Mode, exits: &[&str]) -> PoolDef {
+    PoolDef {
+        name: name.into(),
+        policy,
+        rotation: Rotation {
+            passes: 1,
+            ..Default::default()
+        },
+        probes: vec![],
+        exits: exits.iter().map(|s| s.to_string()).collect(),
+    }
+}
+#[test]
+fn rule_patterns() {
+    use wirepivot::rules::{Matcher, Probe, probe as check};
+    let mut r = rule(
+        "r",
+        &["Example.com", "*.onion", "203.0.113.0/24", "2001:db8::1"],
+        Route::Block,
+    );
+    let m = Matcher::new(&r).unwrap();
+    let client = Some("10.0.0.1".parse().unwrap());
+    for (host, hit) in [
+        ("example.com", true),
+        ("example.com.", true),
+        ("www.example.com", false),
+        ("abc.onion", true),
+        ("onion", false),
+        ("203.0.113.9", true),
+        ("::ffff:203.0.113.9", true),
+        ("2001:db8::1", true),
+        ("198.51.100.1", false),
+    ] {
+        assert_eq!(m.matches(&target(host, 443), client), hit, "{host}");
+    }
+    r.ports = vec!["443".into(), "9100-9199".into()];
+    r.clients = vec!["10.0.0.0/8".into()];
+    let m = Matcher::new(&r).unwrap();
+    assert!(m.matches(&target("example.com", 9150), client));
+    assert!(!m.matches(&target("example.com", 80), client));
+    assert!(!m.matches(&target("example.com", 443), None));
+    assert!(!m.matches(
+        &target("example.com", 443),
+        Some("192.0.2.1".parse().unwrap())
+    ));
+    // Empty conditions match everything.
+    assert!(
+        Matcher::new(&rule("any", &[], Route::Block))
+            .unwrap()
+            .matches(&target("x", 1), None)
+    );
+    for bad in [
+        ("hosts", "bad host"),
+        ("hosts", "*."),
+        ("ports", "0"),
+        ("ports", "90-80"),
+        ("ports", "x"),
+        ("clients", "nope"),
+        ("countries", "NL"),
+        ("countries", "nld"),
+    ] {
+        let mut r = rule("r", &[], Route::Block);
+        match bad.0 {
+            "hosts" => r.hosts = vec![bad.1.into()],
+            "ports" => r.ports = vec![bad.1.into()],
+            "clients" => r.clients = vec![bad.1.into()],
+            _ => r.countries = vec![bad.1.into()],
+        }
+        assert!(Matcher::new(&r).is_err(), "{bad:?}");
+    }
+    assert!(matches!(check("https://example.org/"), Ok(Probe::Https(_))));
+    assert!(
+        matches!(check("stats.i2p:80"), Ok(Probe::Connect(t)) if t.host == "stats.i2p" && t.port == 80)
+    );
+    assert!(matches!(check("[fd00::1]:80"), Ok(Probe::Connect(t)) if t.host == "fd00::1"));
+    for bad in ["stats.i2p", "u@host:80", "host:0", "https://", ":80"] {
+        assert!(check(bad).is_err(), "{bad}");
+    }
+}
+fn routed() -> Policy {
+    Policy {
+        revision: 1,
+        policy: Mode::RoundRobin,
+        order: ["a", "b", "c", "d"].map(String::from).to_vec(),
+        disabled: vec![],
+        tuning: Tuning {
+            passes: 1,
+            ..Default::default()
+        },
+        pools: vec![
+            pool_def("Clear", Mode::RoundRobin, &["a", "b"]),
+            pool_def("Tor", Mode::Failover, &["c", "d"]),
+        ],
+        rules: vec![
+            rule("Onion", &["*.onion"], Route::Pool("Tor".into())),
+            rule("Bad", &["*.bad"], Route::Block),
+            Rule {
+                fallback: true,
+                ..rule("Pin", &["pin.example"], Route::Exit("b".into()))
+            },
+            rule("Strict", &["strict.example"], Route::Exit("b".into())),
+            Rule {
+                countries: vec!["de".into()],
+                ..rule("German", &["de.example"], Route::Pool("Tor".into()))
+            },
+            rule("Skip", &["skip.example"], Route::Default),
+            Rule {
+                off: true,
+                ..rule("Off", &[], Route::Block)
+            },
+        ],
+        default_route: Route::Pool("Clear".into()),
+    }
+}
+#[test]
+fn routing_policies_are_checked() {
+    let ids = ["a", "b", "c", "d"].map(String::from).to_vec();
+    routed().validate(&ids).unwrap();
+    type Change = fn(&mut Policy);
+    let broken: Vec<(&str, Change)> = vec![
+        ("duplicate pool", |p| p.pools[1].name = "Clear".into()),
+        ("blank pool name", |p| p.pools[1].name = " Tor".into()),
+        ("exit in two pools", |p| p.pools[1].exits.push("a".into())),
+        ("exit in no pool", |p| {
+            p.pools[1].exits.pop();
+        }),
+        ("unknown member", |p| p.pools[1].exits.push("zz".into())),
+        ("too many pools", |p| {
+            p.pools
+                .extend((0..31).map(|i| pool_def(&format!("p{i}"), Mode::Random, &[])))
+        }),
+        ("bad pool probe", |p| {
+            p.pools[0].probes = vec!["nope".into()]
+        }),
+        ("too many pool probes", |p| {
+            p.pools[0].probes = vec!["h:1".into(); 9]
+        }),
+        ("bad pool range", |p| p.pools[0].rotation.min = 0),
+        ("all exits with pools", |p| p.default_route = Route::Default),
+        ("default to one exit", |p| {
+            p.default_route = Route::Exit("a".into())
+        }),
+        ("default to missing pool", |p| {
+            p.default_route = Route::Pool("Nope".into())
+        }),
+        ("unknown rule pool", |p| {
+            p.rules[0].to = Route::Pool("Nope".into())
+        }),
+        ("unknown rule exit", |p| {
+            p.rules[2].to = Route::Exit("zz".into())
+        }),
+        ("country on an exit", |p| {
+            p.rules[2].countries = vec!["de".into()]
+        }),
+        ("blocked fallback", |p| p.rules[1].fallback = true),
+        ("bad rule name", |p| p.rules[0].name = String::new()),
+        ("bad pattern", |p| p.rules[0].hosts = vec!["a b".into()]),
+        ("too many patterns", |p| {
+            p.rules[0].ports = vec!["1".into(); 17]
+        }),
+        ("too many rules", |p| {
+            p.rules = vec![rule("r", &[], Route::Block); 65]
+        }),
+    ];
+    for (name, change) in broken {
+        let mut p = routed();
+        change(&mut p);
+        assert!(p.validate(&ids).is_err(), "{name}");
+    }
+    // Without pools only every exit can be the default route, and Block is refused.
+    let mut p = routed();
+    p.pools.clear();
+    p.rules.clear();
+    p.default_route = Route::Block;
+    assert!(p.validate(&ids).is_err());
+    p.default_route = Route::Default;
+    p.validate(&ids).unwrap();
+    // Older state has none of these fields and loads with no pools or rules.
+    let p: Policy = serde_json::from_str(
+        r#"{"revision":1,"policy":"failover","tuning":{},"order":[],"disabled":[]}"#,
+    )
+    .unwrap();
+    assert!(p.pools.is_empty() && p.rules.is_empty() && p.default_route == Route::Default);
+    // Startup configuration takes the same settings.
+    let c: Settings = toml::from_str("listen='127.0.0.1:1080'\nallow_anonymous=true\nprobe_urls=['https://example.org/']\ndefault_route={pool='Tor'}\n[[exits]]\nid='t'\nsocks='127.0.0.1:9050'\n[[pools]]\nname='Tor'\nexits=['t']\nprobes=['example.onion:80']\n[pools.rotation]\nmin='1m'\nmax='2m'\n[[rules]]\nname='Onions'\nhosts=['*.onion']\nto={pool='Tor'}\n[[rules]]\nname='Bad'\nto='block'").unwrap();
+    let p = c.validate().unwrap();
+    assert_eq!(
+        (p.pools[0].rotation.min, p.rules[1].to.clone()),
+        (60, Route::Block)
+    );
+}
+fn live(policy: Policy, countries: &[&str]) -> Pool {
+    let workers = policy
+        .order
+        .iter()
+        .zip(countries)
+        .map(|(id, cc)| Worker::new(id.clone(), String::new(), cc.to_string(), false))
+        .collect();
+    let mut p = Pool::new(policy, workers);
+    for i in 0..p.workers.len() {
+        p.observe(i, 0, Some(3), "fixture")
+    }
+    p
+}
+#[tokio::test]
+async fn rules_choose_a_pool_or_an_exit() {
+    let shared = Arc::new(Mutex::new(live(routed(), &["nl", "nl", "NL", "DE"])));
+    let take = |host: &str| {
+        let way = shared.lock().unwrap().decide(&target(host, 443), None)?;
+        Lease::take(&shared, None, &way).map(|l| l.index)
+    };
+    // The default route rotates inside its pool only.
+    assert_eq!(
+        (take("x.org"), take("x.org"), take("x.org")),
+        (Some(0), Some(1), Some(0))
+    );
+    // A failover pool keeps its own active exit.
+    assert_eq!((take("a.onion"), take("b.onion")), (Some(2), Some(2)));
+    assert_eq!(take("x.bad"), None);
+    assert_eq!(take("pin.example"), Some(1));
+    // A country filter borrows an exit without moving the pool's active one.
+    assert_eq!(take("de.example"), Some(3));
+    assert_eq!(take("a.onion"), Some(2));
+    // Default skips later rules, and an off rule never matches.
+    assert_eq!(take("skip.example"), Some(1));
+    {
+        let p = shared.lock().unwrap();
+        assert_eq!(p.hits, vec![3, 1, 1, 0, 1, 1, 0, 3]);
+        assert_eq!(p.workers[p.active()[0]].id, "c");
+    }
+    // A pinned exit that is down refuses, unless the rule falls back to the default route.
+    {
+        let mut p = shared.lock().unwrap();
+        let generation = p.workers[1].generation;
+        p.fail(1, generation, "stopped");
+    }
+    assert_eq!(take("strict.example"), None);
+    assert_eq!(take("pin.example"), Some(0));
+    // A down failover exit hands over inside its pool.
+    {
+        let mut p = shared.lock().unwrap();
+        let generation = p.workers[2].generation;
+        p.fail(2, generation, "stopped");
+    }
+    assert_eq!(take("a.onion"), Some(3));
+    // Blocking everything else still lets rules through.
+    let mut policy = routed();
+    policy.default_route = Route::Block;
+    let mut p = live(policy, &["nl", "nl", "nl", "de"]);
+    assert!(p.decide(&target("x.org", 1), None).is_none());
+    assert!(p.decide(&target("a.onion", 1), None).is_some());
+    assert!(p.route(&Route::Default).is_none());
+    let shared = Arc::new(Mutex::new(p));
+    assert!(Lease::acquire(&shared, None).is_none());
+}
+#[test]
+fn pools_have_their_own_rotation_and_health() {
+    let mut policy = routed();
+    policy.pools[0].policy = Mode::Random;
+    policy.pools[0].rotation.schedule = true;
+    policy.pools[0].rotation.slow = 2;
+    policy.pools[1].rotation.passes = 3;
+    let p = live(policy, &["nl"; 4]);
+    // Clear marks 3 ms as slow, and Tor needs three passes.
+    assert_eq!(p.state(0), Health::Degraded);
+    assert_eq!(p.state(2), Health::Recovering);
+    assert!(p.probes(0).is_none());
+    let way = p.route(&Route::Pool("Clear".into())).unwrap();
+    assert!(p.lifetime(0, &way).is_some());
+    let pinned = p.route(&Route::Exit("a".into())).unwrap();
+    assert!(p.lifetime(0, &pinned).is_none());
+    let way = p.route(&Route::Pool("Tor".into())).unwrap();
+    assert!(p.lifetime(2, &way).is_none());
+    // Random never repeats the last exit while another is eligible.
+    let shared = Arc::new(Mutex::new(p));
+    let way = shared
+        .lock()
+        .unwrap()
+        .route(&Route::Pool("Clear".into()))
+        .unwrap();
+    let mut last = None;
+    for _ in 0..50 {
+        let i = Lease::take(&shared, None, &way).unwrap().index;
+        assert_ne!(Some(i), last);
+        last = Some(i);
+    }
+    // A pool's own probes replace the gateway's.
+    let mut policy = routed();
+    policy.pools[1].probes = vec!["stats.i2p:80".into()];
+    let p = live(policy, &["nl"; 4]);
+    assert!(p.probes(2).is_some() && p.probes(0).is_none());
+}
+#[test]
+fn warm_limits_apply_per_pool() {
+    let mut policy = routed();
+    policy.rules.retain(|r| r.name == "Onion");
+    policy.pools[0].rotation.warm = 1;
+    policy.pools[1].rotation.warm = 1;
+    let mut p = live(policy.clone(), &["nl"; 4]);
+    let warm = |p: &Pool| p.workers.iter().map(|w| w.warm).collect::<Vec<_>>();
+    assert_eq!(warm(&p), [true, false, true, false]);
+    // A rule that names an exit keeps it warm, unless it is disabled.
+    policy.revision += 1;
+    policy.rules.push(rule("Pin", &[], Route::Exit("b".into())));
+    p.install(policy.clone());
+    assert_eq!(warm(&p), [true, true, true, false]);
+    policy.disabled.push("b".into());
+    p.install(policy.clone());
+    assert_eq!(warm(&p), [true, false, true, false]);
+    // Hit counts survive revisions that keep the rules.
+    p.decide(&target("a.onion", 1), None);
+    policy.disabled.clear();
+    p.install(policy.clone());
+    assert_eq!(p.hits[0], 1);
+    policy.rules.pop();
+    p.install(policy);
+    assert_eq!(p.hits, vec![0, 0]);
+}
+#[test]
+fn pools_keep_their_place_across_edits() {
+    let shared = Arc::new(Mutex::new(live(routed(), &["nl"; 4])));
+    let way = shared
+        .lock()
+        .unwrap()
+        .route(&Route::Pool("Tor".into()))
+        .unwrap();
+    assert_eq!(Lease::take(&shared, None, &way).unwrap().index, 2);
+    let mut p = shared.lock().unwrap();
+    let settings: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='a'\nsocks='127.0.0.1:9'",
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for w in p.workers.iter_mut() {
+        w.backend = Some(Arc::new(
+            rt.block_on(wirepivot::worker::Backend::prepare(&settings, 0))
+                .unwrap(),
+        ));
+    }
+    let mut workers = p.workers.clone();
+    workers.reverse();
+    let mut policy = p.policy.clone();
+    policy.revision += 1;
+    p.reconfigure(workers, policy.clone());
+    assert_eq!(p.workers[p.active()[0]].id, "c");
+    // A changed strategy starts without an active exit, and a renamed pool starts fresh.
+    policy.pools[1].policy = Mode::RoundRobin;
+    p.install(policy.clone());
+    assert!(p.active().is_empty());
+    policy.pools[1].policy = Mode::Failover;
+    p.install(policy.clone());
+    drop(p);
+    assert_eq!(Lease::take(&shared, None, &way).unwrap().index, 1);
+    let mut p = shared.lock().unwrap();
+    policy.pools[1].name = "Onion".into();
+    policy.rules.clear();
+    let workers = p.workers.clone();
+    p.reconfigure(workers, policy.clone());
+    assert!(p.active().is_empty());
+    policy.pools[1].name = "Hidden".into();
+    p.install(policy);
+    assert_eq!(p.groups[1].name, "Hidden");
+}
+#[tokio::test]
+async fn new_exits_join_a_pool() {
+    use wirepivot::inventory::{Inventory, Saved};
+    let settings = |exits: &[&str]| -> Settings {
+        let mut text =
+            "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n"
+                .to_string();
+        for (n, id) in exits.iter().enumerate() {
+            text += &format!("[[exits]]\nid='{id}'\nsocks='127.0.0.1:{}'\n", 20000 + n);
+        }
+        toml::from_str(&text).unwrap()
+    };
+    let mut policy = routed();
+    policy.rules.clear();
+    let saved = |policy: &Policy| Saved {
+        policy: policy.clone(),
+        client_endpoint: String::new(),
+        web_exits: vec![],
+    };
+    // A removed exit leaves its pool, and a new one joins the default route's pool.
+    let (inv, plan) =
+        Inventory::prepare(settings(&["a", "c", "d", "e"]), Some(saved(&policy)), None)
+            .await
+            .unwrap();
+    assert_eq!(plan.policy.pools[0].exits, ["a", "e"]);
+    drop(inv);
+    // When everything else is blocked, it joins the first pool.
+    policy.default_route = Route::Block;
+    let (_, plan) = Inventory::prepare(
+        settings(&["a", "b", "c", "d", "f"]),
+        Some(saved(&policy)),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.policy.pools[0].exits, ["a", "b", "f"]);
+}
+#[tokio::test]
+async fn pools_probe_with_their_own_targets() {
+    use tokio::net::TcpListener;
+    use wirepivot::worker::{Backend, Runtime, connector};
+    // A SOCKS exit that accepts the first CONNECT and refuses the rest.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut code = 0;
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut greeting = [0; 3];
+            if s.read_exact(&mut greeting).await.is_err() {
+                continue;
+            }
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut cmd = [0; 4];
+            s.read_exact(&mut cmd).await.unwrap();
+            let mut rest = vec![0; s.read_u8().await.unwrap() as usize + 2];
+            s.read_exact(&mut rest).await.unwrap();
+            s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            code = 5;
+        }
+    });
+    let settings: Settings = toml::from_str(&format!(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[[exits]]\nid='i2p'\nsocks='{addr}'"
+    ))
+    .unwrap();
+    let backend = Arc::new(Backend::prepare(&settings, 0).await.unwrap());
+    let mut def = pool_def("I2P", Mode::Failover, &["i2p"]);
+    def.probes = vec!["stats.i2p:80".into()];
+    def.rotation.interval = 1;
+    def.rotation.timeout = 0;
+    def.rotation.failures = 1;
+    def.rotation.timeout = 1;
+    def.rotation.interval = 2;
+    let policy = Policy {
+        revision: 1,
+        policy: Mode::RoundRobin,
+        order: vec!["i2p".into()],
+        disabled: vec![],
+        tuning: Tuning::default(),
+        pools: vec![def],
+        rules: vec![],
+        default_route: Route::Pool("I2P".into()),
+    };
+    let mut w = Worker::new("i2p".into(), String::new(), String::new(), false);
+    w.backend = Some(backend.clone());
+    let p = Arc::new(Mutex::new(Pool::new(policy, vec![w])));
+    let runtime = Arc::new(Runtime {
+        urls: vec![probe("https://example.net").unwrap()],
+        tls: connector(&settings).unwrap(),
+        drain: Duration::from_millis(100),
+    });
+    let failed = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(backend.clone().run(p.clone(), vec![], runtime, failed));
+    let events = || {
+        p.lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|e| e.3.clone())
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..100 {
+        if events().iter().any(|e| e.contains("Pool probe failed")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        backend.wake.notify_one();
+    }
+    let seen = events();
+    assert!(
+        seen.iter().any(|e| e == "Ready · Pool probe passed"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|e| e.contains("Pool probe failed")),
+        "{seen:?}"
+    );
+    backend.retire();
+    backend.stopped().await;
+}
+#[tokio::test]
+async fn blocked_destinations_are_refused() {
+    use tokio::net::{TcpListener, TcpStream};
+    use wirepivot::gateway::Gateway;
+    let mut policy = routed();
+    policy.rules = vec![rule("Bad", &["*.bad"], Route::Block)];
+    let p = Arc::new(Mutex::new(live(policy, &["nl"; 4])));
+    let svc = Gateway::new(
+        p.clone(),
+        Access {
+            domains: true,
+            ..open()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (s, _) = listener.accept().await.unwrap();
+    c.write_all(b"CONNECT x.bad:80 HTTP/1.1\r\nHost: x.bad:80\r\n\r\n")
+        .await
+        .unwrap();
+    svc.serve(s).await.unwrap();
+    let mut r = String::new();
+    c.read_to_string(&mut r).await.unwrap();
+    assert!(r.starts_with("HTTP/1.1 403"));
+    assert_eq!(p.lock().unwrap().hits, vec![1, 0]);
 }
 
 #[test]

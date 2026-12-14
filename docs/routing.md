@@ -29,3 +29,25 @@ A planned policy change leaves open streams alone. A confirmed failure can be sk
 A transport failure or timeout before CONNECT succeeds allows one attempt on another eligible exit. A timeout can produce two remote TCP opens. Destination refusals are returned to the client. The gateway never replays application data. A broken established stream must reconnect. If every exit is down, the gateway refuses the connection and continues probing.
 
 SIGTERM and SIGINT stop admission and allow streams to drain for up to 30 seconds by default. Allow additional time for child cleanup in the service manager. Use a process group or container to clean up children on a hard crash. A single host remains a failure domain.
+
+## Rules and pools
+
+A **pool** is a named group of exits with its own strategy, schedule, warm limit, health thresholds and, optionally, its own probe targets. Each exit belongs to one pool. Without pools, every exit is in one implicit group that uses the gateway's strategy and tuning, as before.
+
+A **rule** sends matching connections to a pool, to one exit, to the default route, or blocks them. Rules are checked in order and the first enabled match wins. A connection that matches no rule takes the **default route**: every exit when there are no pools, otherwise one pool or Block.
+
+A rule matches when every condition it sets matches:
+
+| Condition | Matches |
+| --- | --- |
+| hosts | `example.com` (that name only), `*.example.com` (its subdomains, not the name itself), an IP address or a CIDR |
+| ports | `443` or a range such as `9100-9199` |
+| clients | The client's address, as CIDRs |
+
+An empty condition matches anything. Name patterns only see names the client sends. A client that resolves names itself sends IP addresses, which only IP and CIDR patterns match. A rule that targets a pool can also narrow it to exits in some countries.
+
+When a rule's pool or exit has no usable exit, the connection is refused. Set `fallback` on the rule to use the default route instead. To keep names such as `.onion` or `.i2p` off other exits, give them a rule with fallback off, or a Block rule. Blocked connections get SOCKS reply 2 (not allowed by ruleset) or HTTP 403.
+
+Each pool keeps its own round-robin position and failover active exit. A country filter borrows exits without moving the pool's active one. A pool's warm limit counts its own members only. An exit that a rule targets directly stays warm while that rule is on, and a session pinned to one exit is never closed by a schedule. A connect retry stays within the rule's target.
+
+Pool probe targets replace the gateway's `probe_urls` for that pool's exits. An `https://` URL must return 204, as the gateway probes do. A `host:port` target passes when the exit opens a connection to it. Use these for I2P or mesh exits that cannot reach clearnet probe URLs.

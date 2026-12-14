@@ -14,7 +14,7 @@ pub struct Access {
     pub domains: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Target {
     pub host: String,
     pub port: u16,

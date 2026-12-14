@@ -42,7 +42,7 @@ try {
   await click("Drain exit");
   await click("Resume");
   await visible("resumed");
-  await click("Configuration");
+  await click("Pools");
   await page.locator(".choices > button").nth(1).click();
   await page.getByRole("switch", { name: "Rotate on a schedule" }).click();
   const span = (name) => page.getByLabel(name, { exact: true });
@@ -50,11 +50,14 @@ try {
   await span("Longest").fill("1h");
   await visible("shortest time exceeds");
   await span("Shortest").fill("10m");
-  await click("Warm pool");
+  const tab = (name) =>
+    page.locator(".pool-tabs button", { hasText: name }).click();
+  await tab("Warm pool");
   await page.getByLabel("Max warm exits").fill("2");
-  await click("Rotation");
+  await tab("Exits");
   await click("Move b up");
   await click("Move b down");
+  await click("Configuration");
   await click("Health & limits");
   await page.locator("input").nth(1).fill("3");
   await visible("probe timeout must be shorter");
@@ -70,7 +73,7 @@ try {
   await click("Routing");
   await visible("Resumed");
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const name of ["Exits", "Configuration", "Overview"]) {
+  for (const name of ["Exits", "Pools", "Rules", "Configuration", "Overview"]) {
     await page.locator("nav").getByText(name).click();
     assert.equal(
       await page.evaluate(() => document.documentElement.scrollWidth),

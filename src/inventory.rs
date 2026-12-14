@@ -1,6 +1,6 @@
 //! An inventory is prepared and checked in isolation before it replaces a live pool.
 use crate::{
-    config::{self, Exit, Policy, Settings},
+    config::{self, Exit, Policy, Route, Settings},
     gateway::Gateway,
     pool::{Pool, Worker},
     protocol::Access,
@@ -260,9 +260,23 @@ impl Inventory {
         // Retain routing choices by ID across edits and startup inventory changes.
         policy.order.retain(|id| base.order.contains(id));
         policy.disabled.retain(|id| base.order.contains(id));
+        for pool in &mut policy.pools {
+            pool.exits.retain(|id| base.order.contains(id));
+        }
+        // New exits join the default route's pool, or the first pool.
+        let home = match &policy.default_route {
+            Route::Pool(name) => policy.pools.iter().position(|p| &p.name == name),
+            _ => None,
+        }
+        .unwrap_or(0);
         for id in &base.order {
             if !policy.order.contains(id) {
                 policy.order.push(id.clone());
+            }
+            if !policy.pools.iter().any(|p| p.exits.contains(id))
+                && let Some(pool) = policy.pools.get_mut(home)
+            {
+                pool.exits.push(id.clone())
             }
         }
         policy.validate(&base.order)?;

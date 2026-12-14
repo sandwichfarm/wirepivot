@@ -1,3 +1,4 @@
+use crate::rules;
 use anyhow::{Context, Result, ensure};
 use axum::http::Uri;
 use ipnet::IpNet;
@@ -34,6 +35,12 @@ pub struct Settings {
     pub policy: Mode,
     #[serde(default)]
     pub tuning: Tuning,
+    #[serde(default)]
+    pub pools: Vec<PoolDef>,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub default_route: Route,
     pub admin: Option<Admin>,
 }
 #[derive(Clone, Deserialize)]
@@ -125,6 +132,106 @@ impl Default for Tuning {
         }
     }
 }
+// Where a rule, or the default route, sends a connection.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    // In a rule: skip later rules and use the default route. As the default
+    // route: every exit, which is only valid while there are no pools.
+    #[default]
+    Default,
+    Block,
+    Pool(String),
+    Exit(String),
+}
+// A pool's own rotation and health settings. Connection limits stay gateway-wide.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rotation {
+    pub schedule: bool,
+    #[serde(deserialize_with = "duration")]
+    pub min: u64,
+    #[serde(deserialize_with = "duration")]
+    pub max: u64,
+    pub warm: u64,
+    pub interval: u64,
+    pub timeout: u64,
+    pub passes: u64,
+    pub failures: u64,
+    pub slow: u64,
+}
+impl Default for Rotation {
+    fn default() -> Self {
+        let t = Tuning::default();
+        Self {
+            schedule: t.schedule,
+            min: t.min,
+            max: t.max,
+            warm: t.warm,
+            interval: t.interval,
+            timeout: t.timeout,
+            passes: t.passes,
+            failures: t.failures,
+            slow: t.slow,
+        }
+    }
+}
+impl Rotation {
+    // The gateway's tuning with this pool's settings in place.
+    pub fn apply(&self, base: &Tuning) -> Tuning {
+        Tuning {
+            schedule: self.schedule,
+            min: self.min,
+            max: self.max,
+            warm: self.warm,
+            interval: self.interval,
+            timeout: self.timeout,
+            passes: self.passes,
+            failures: self.failures,
+            slow: self.slow,
+            ..base.clone()
+        }
+    }
+}
+// A named group of exits with its own rotation. Each exit is in one pool.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolDef {
+    pub name: String,
+    #[serde(default)]
+    pub policy: Mode,
+    #[serde(default)]
+    pub rotation: Rotation,
+    // HTTPS URLs or host:port connect checks. Empty uses the gateway's probes.
+    #[serde(default)]
+    pub probes: Vec<String>,
+    // Members in priority order.
+    #[serde(default)]
+    pub exits: Vec<String>,
+}
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub name: String,
+    #[serde(default)]
+    pub off: bool,
+    // Names, *.suffixes, IP addresses or CIDRs. Empty matches any destination.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    // Ports or ranges such as 9100-9199. Empty matches any port.
+    #[serde(default)]
+    pub ports: Vec<String>,
+    // Client networks. Empty matches any client.
+    #[serde(default)]
+    pub clients: Vec<String>,
+    // Narrow a pool to exits in these countries.
+    #[serde(default)]
+    pub countries: Vec<String>,
+    pub to: Route,
+    // Use the default route when the target has no usable exit. Off refuses.
+    #[serde(default)]
+    pub fallback: bool,
+}
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -133,10 +240,43 @@ pub struct Policy {
     pub tuning: Tuning,
     pub order: Vec<String>,
     pub disabled: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<PoolDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub default_route: Route,
+}
+fn tuning(t: &Tuning) -> Result<()> {
+    ensure!(
+        t.min > 0 && t.min <= t.max && t.max <= 604_800,
+        "invalid rotation range"
+    );
+    ensure!(
+        t.timeout > 0
+            && t.timeout < t.interval
+            && t.interval <= 300
+            && (1..=20).contains(&t.passes)
+            && (1..=20).contains(&t.failures)
+            && t.slow <= 60_000,
+        "invalid health thresholds"
+    );
+    ensure!(
+        t.limit > 0
+            && t.limit <= t.total
+            && t.total <= 1_000_000
+            && (1..=120).contains(&t.budget)
+            && (1..=86400).contains(&t.idle)
+            && t.warm <= 128,
+        "invalid limits"
+    );
+    Ok(())
+}
+fn label(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len()) && s.trim() == s && !s.chars().any(char::is_control)
 }
 impl Policy {
     pub fn validate(&self, ids: &[String]) -> Result<()> {
-        let t = &self.tuning;
         ensure!(self.revision > 0, "invalid revision");
         ensure!(
             self.order.len() == ids.len() && ids.iter().all(|i| self.order.contains(i)),
@@ -147,28 +287,66 @@ impl Policy {
                 && (ids.is_empty() || ids.iter().any(|i| !self.disabled.contains(i))),
             "invalid disabled exits"
         );
+        tuning(&self.tuning)?;
+        ensure!(self.pools.len() <= 32, "too many pools");
+        let mut names = HashSet::new();
+        let mut members = HashSet::new();
+        for pool in &self.pools {
+            ensure!(
+                label(&pool.name, 32) && names.insert(pool.name.as_str()),
+                "bad or duplicate pool name"
+            );
+            ensure!(
+                pool.exits
+                    .iter()
+                    .all(|id| ids.contains(id) && members.insert(id.as_str())),
+                "an exit must be in exactly one pool"
+            );
+            ensure!(pool.probes.len() <= 8, "too many pool probes");
+            for probe in &pool.probes {
+                rules::probe(probe)?;
+            }
+            tuning(&pool.rotation.apply(&self.tuning))?;
+        }
         ensure!(
-            t.min > 0 && t.min <= t.max && t.max <= 604_800,
-            "invalid rotation range"
+            self.pools.is_empty() || members.len() == ids.len(),
+            "an exit must be in exactly one pool"
         );
+        let target = |to: &Route| match to {
+            Route::Pool(name) => names.contains(name.as_str()),
+            Route::Exit(id) => ids.contains(id),
+            Route::Default | Route::Block => true,
+        };
         ensure!(
-            t.timeout > 0
-                && t.timeout < t.interval
-                && t.interval <= 300
-                && (1..=20).contains(&t.passes)
-                && (1..=20).contains(&t.failures)
-                && t.slow <= 60_000,
-            "invalid health thresholds"
+            match &self.default_route {
+                Route::Default => self.pools.is_empty(),
+                Route::Block => !self.pools.is_empty(),
+                Route::Pool(_) => target(&self.default_route),
+                Route::Exit(_) => false,
+            },
+            "invalid default route"
         );
-        ensure!(
-            t.limit > 0
-                && t.limit <= t.total
-                && t.total <= 1_000_000
-                && (1..=120).contains(&t.budget)
-                && (1..=86400).contains(&t.idle)
-                && t.warm <= 128,
-            "invalid limits"
-        );
+        ensure!(self.rules.len() <= 64, "too many rules");
+        for rule in &self.rules {
+            ensure!(label(&rule.name, 64), "invalid rule name");
+            ensure!(
+                rule.hosts.len() <= 64
+                    && rule.ports.len() <= 16
+                    && rule.clients.len() <= 16
+                    && rule.countries.len() <= 64,
+                "too many rule patterns"
+            );
+            rules::Matcher::new(rule)?;
+            ensure!(target(&rule.to), "rule target does not exist");
+            ensure!(
+                rule.countries.is_empty() || matches!(rule.to, Route::Pool(_)),
+                "only a pool can be narrowed by country"
+            );
+            ensure!(
+                !rule.fallback || matches!(rule.to, Route::Pool(_) | Route::Exit(_)),
+                "only a pool or an exit can fall back"
+            );
+        }
         Ok(())
     }
 }
@@ -409,6 +587,9 @@ impl Settings {
             tuning: self.tuning.clone(),
             order: ids.clone(),
             disabled: vec![],
+            pools: self.pools.clone(),
+            rules: self.rules.clone(),
+            default_route: self.default_route.clone(),
         };
         base.validate(&ids)?;
         Ok(base)
