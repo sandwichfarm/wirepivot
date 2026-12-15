@@ -42,10 +42,7 @@ impl Gateway {
     pub async fn serve(&self, mut client: TcpStream) -> Result<()> {
         client.set_nodelay(true)?;
         let peer = client.peer_addr().ok().map(|a| a.ip());
-        let (budget, idle) = {
-            let p = self.pool.lock().unwrap();
-            (p.policy.tuning.budget, p.policy.tuning.idle)
-        };
+        let idle = self.pool.lock().unwrap().policy.tuning.idle;
         let req = timeout(
             Duration::from_secs(5),
             protocol::handshake(&mut client, self.access.auth.as_deref()),
@@ -63,7 +60,8 @@ impl Gateway {
             return protocol::reply(&mut client, req.http, 2).await;
         };
         let bytes = visit.as_ref().map(|v| v.bytes.clone()).unwrap_or_default();
-        let deadline = Instant::now() + Duration::from_secs(budget);
+        // Set by the first exit's pool, whose connect budget applies.
+        let mut deadline = None;
         let mut skip = None;
         for _ in 0..2 {
             let Some(lease) = Lease::take(&self.pool, skip, &way) else {
@@ -71,10 +69,13 @@ impl Gateway {
             };
             let i = lease.index;
             let exit = lease.backend.clone().expect("routable exits have a worker");
+            let budget = self.pool.lock().unwrap().tuning(i).budget;
+            let deadline = *deadline.get_or_insert(Instant::now() + Duration::from_secs(budget));
             let until = deadline.min(Instant::now() + Duration::from_millis(budget * 500));
+            let auth = exit.credentials(peer, &req.target);
             let response = timeout_at(
                 until,
-                protocol::connect(&exit.endpoint, exit.auth.as_deref(), &req.target),
+                protocol::connect(&exit.endpoint, auth.as_deref(), &req.target),
             )
             .await;
             match response {

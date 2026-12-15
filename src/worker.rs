@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, Settings, Speed},
+    config::{self, Isolate, Settings, Speed},
     pool::Shared,
     protocol::{self, Target},
     rules::Probe,
@@ -39,6 +39,9 @@ pub struct Backend {
     pub id: String,
     pub endpoint: String,
     pub auth: Option<String>,
+    pub isolate: Isolate,
+    // Mixed into isolation usernames, so they reveal no client address or host.
+    salt: u64,
     pub wake: Notify,
     // Everything that requires a new worker process when it changes.
     pub key: Vec<u8>,
@@ -64,7 +67,7 @@ pub struct Runtime {
 impl Backend {
     pub fn key(cfg: &Settings, i: usize) -> Result<Vec<u8>> {
         let exit = &cfg.exits[i];
-        let mut key = format!("{}\0{}\0", exit.id, exit.socks).into_bytes();
+        let mut key = format!("{}\0{}\0{:?}\0", exit.id, exit.socks, exit.isolate).into_bytes();
         for (tag, path) in [(b'w', &exit.wg_config), (b'a', &exit.auth_file)] {
             key.push(tag);
             key.extend(
@@ -82,6 +85,8 @@ impl Backend {
             id: exit.id.clone(),
             endpoint: exit.socks.clone(),
             auth: exit.auth_file.as_deref().map(config::auth).transpose()?,
+            isolate: exit.isolate,
+            salt: rand::random(),
             wake: Notify::new(),
             key: Self::key(cfg, i)?,
             identity: exit
@@ -125,6 +130,20 @@ impl Backend {
             );
         }
         Ok(worker)
+    }
+    // SOCKS5 credentials for one stream. With isolation each client, host or
+    // connection gets its own made-up login, so Tor gives it its own circuit.
+    pub fn credentials(&self, peer: Option<std::net::IpAddr>, target: &Target) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        self.salt.hash(&mut h);
+        match self.isolate {
+            Isolate::Off => return self.auth.clone(),
+            Isolate::Client => peer.hash(&mut h),
+            Isolate::Host => target.host.to_ascii_lowercase().hash(&mut h),
+            Isolate::Connection => rand::random::<u64>().hash(&mut h),
+        }
+        Some(format!("wirepivot-{:016x}:isolate", h.finish()))
     }
     // Keep a private profile on disk for as long as this worker may restart.
     pub fn keep(&mut self, file: Option<NamedTempFile>) {

@@ -2644,3 +2644,205 @@ fn selection_settings_are_checked_and_left_out_of_state() {
         );
     }
 }
+#[tokio::test]
+async fn dedicated_proxies_get_a_pool_and_a_rule() {
+    use wirepivot::inventory::{Definition, Edit, Inventory, Saved};
+    let settings: Settings = toml::from_str(
+        "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\n[admin]\nlisten='127.0.0.1:9090'\ntoken_file='/t'\nstate_file='/s'",
+    )
+    .unwrap();
+    let exit = |id: &str, port: u16| Definition {
+        id: id.into(),
+        city: String::new(),
+        country: String::new(),
+        socks: format!("127.0.0.1:{port}"),
+        managed: false,
+        isolate: Isolate::Off,
+        secret: String::new(),
+    };
+    let base = Policy {
+        revision: 1,
+        policy: Mode::Random,
+        order: vec!["b".into(), "a".into()],
+        disabled: vec![],
+        tuning: Tuning::default(),
+        pools: vec![],
+        rules: vec![],
+        default_route: Route::Default,
+    };
+    let mut policy = base.clone();
+    let mut add: Edit = serde_json::from_str(
+        r#"{"action":"add","exit":{"id":"tor","city":"","country":"","socks":"127.0.0.1:9050","managed":false},
+            "route":{"pool":"Tor","hosts":["*.onion"],"rotation":{"budget":30,"timeout":15,"interval":30}}}"#,
+    )
+    .unwrap();
+    let (route, id) = add.dedicate().unwrap();
+    assert!(add.dedicate().is_none());
+    route.apply(&mut policy, &id).unwrap();
+    // Everything else keeps its order and strategy in a pool of its own.
+    assert_eq!(policy.pools[0].name, MAIN_POOL);
+    assert_eq!(policy.pools[0].exits, ["b", "a"]);
+    assert_eq!(policy.pools[0].policy, Mode::Random);
+    assert_eq!(policy.default_route, Route::Pool(MAIN_POOL.into()));
+    assert_eq!(policy.pools[1].exits, ["tor"]);
+    assert_eq!(policy.pools[1].rotation.apply(&policy.tuning).budget, 30);
+    assert_eq!(policy.rules[0].hosts, ["*.onion"]);
+    assert_eq!(policy.rules[0].to, Route::Pool("Tor".into()));
+    assert!(!policy.rules[0].fallback);
+    // A second proxy for the same names joins that pool without a second rule.
+    let again: Dedicate = serde_json::from_str(r#"{"pool":"Tor","hosts":["*.onion"]}"#).unwrap();
+    again.apply(&mut policy, "tor2").unwrap();
+    assert_eq!(policy.pools[1].exits, ["tor", "tor2"]);
+    assert_eq!(policy.rules.len(), 1);
+    // A pool is needed, and the name of the pool for everything else is taken.
+    for bad in [
+        r#"{"pool":"I2P","hosts":[]}"#,
+        r#"{"pool":"Main","hosts":["*.i2p"]}"#,
+    ] {
+        let d: Dedicate = serde_json::from_str(bad).unwrap();
+        assert!(d.apply(&mut base.clone(), "x").is_err());
+    }
+    // The whole revision validates with the exits in place.
+    let mut policy = base.clone();
+    policy.order = vec![];
+    let d: Dedicate =
+        serde_json::from_str(r#"{"pool":"I2P","hosts":["*.i2p"],"probes":["stats.i2p:80"]}"#)
+            .unwrap();
+    d.apply(&mut policy, "i2p").unwrap();
+    let saved = Saved {
+        policy,
+        client_endpoint: String::new(),
+        web_exits: vec![exit("clear", 20001), exit("i2p", 20002)],
+        client_labels: vec![],
+    };
+    let (_, plan) = Inventory::prepare(settings, Some(saved), None)
+        .await
+        .unwrap();
+    assert_eq!(plan.policy.pools[0].exits, ["clear"]);
+    assert_eq!(plan.policy.pools[1].exits, ["i2p"]);
+    assert_eq!(plan.policy.pools[1].probes, ["stats.i2p:80"]);
+}
+#[test]
+fn pools_set_their_own_connect_budget() {
+    let base = Tuning::default();
+    let mut r = Rotation::default();
+    assert_eq!(r.apply(&base).budget, base.budget);
+    // Left out of state files while unset, so older releases still load them.
+    assert!(!serde_json::to_string(&r).unwrap().contains("budget"));
+    r.budget = 45;
+    assert_eq!(r.apply(&base).budget, 45);
+    let mut policy = routed();
+    policy.pools[1].rotation.budget = 121;
+    assert!(policy.validate(&policy.order.clone()).is_err());
+    policy.pools[1].rotation.budget = 120;
+    policy.validate(&policy.order.clone()).unwrap();
+}
+#[tokio::test]
+async fn isolated_exits_send_their_own_logins() {
+    use tokio::net::{TcpListener, TcpStream};
+    use wirepivot::{gateway::Gateway, worker::Backend};
+    // Credentials or a managed tunnel cannot be combined with isolation.
+    for extra in ["auth_file='/tmp/x'\n", "wg_config='/tmp/x.conf'\n"] {
+        let s: Settings = toml::from_str(&format!(
+            "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nwireproxy='/bin/true'\nallow_anonymous=true\n[[exits]]\nid='t'\nsocks='127.0.0.1:9050'\nisolate='client'\n{extra}"
+        ))
+        .unwrap();
+        assert!(s.validate().is_err());
+    }
+    // A SOCKS exit like Tor: it accepts any login and records the usernames.
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = upstream.local_addr().unwrap();
+    let users = Arc::new(Mutex::new(Vec::new()));
+    let seen = users.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = upstream.accept().await {
+            let mut greeting = [0; 3];
+            s.read_exact(&mut greeting).await.unwrap();
+            s.write_all(&[5, greeting[2]]).await.unwrap();
+            if greeting[2] == 2 {
+                assert_eq!(s.read_u8().await.unwrap(), 1);
+                let mut user = vec![0; s.read_u8().await.unwrap() as usize];
+                s.read_exact(&mut user).await.unwrap();
+                let mut pass = vec![0; s.read_u8().await.unwrap() as usize];
+                s.read_exact(&mut pass).await.unwrap();
+                s.write_all(&[1, 0]).await.unwrap();
+                seen.lock().unwrap().push(String::from_utf8(user).unwrap());
+            } else {
+                seen.lock().unwrap().push(String::new());
+            }
+            let mut cmd = [0; 4];
+            s.read_exact(&mut cmd).await.unwrap();
+            let mut rest = vec![0; s.read_u8().await.unwrap() as usize + 2];
+            s.read_exact(&mut rest).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        }
+    });
+    let backend = |isolate: &str| {
+        let s: Settings = toml::from_str(&format!(
+            "listen='127.0.0.1:1080'\nprobe_urls=['https://example.net']\nallow_anonymous=true\nallow_domains=true\n[[exits]]\nid='a'\nsocks='{addr}'\nisolate='{isolate}'"
+        ))
+        .unwrap();
+        s.validate().unwrap();
+        async move { Arc::new(Backend::prepare(&s, 0).await.unwrap()) }
+    };
+    let host = |h: &str| Target {
+        host: h.into(),
+        port: 443,
+    };
+    let (one, two) = (Some([10, 0, 0, 1].into()), Some([10, 0, 0, 2].into()));
+    let b = backend("client").await;
+    assert_eq!(
+        b.credentials(one, &host("x")),
+        b.credentials(one, &host("y"))
+    );
+    assert_ne!(
+        b.credentials(one, &host("x")),
+        b.credentials(two, &host("x"))
+    );
+    // The login reveals neither the client address nor the destination.
+    assert!(!b.credentials(one, &host("x")).unwrap().contains("10.0.0.1"));
+    let b = backend("host").await;
+    assert_eq!(
+        b.credentials(one, &host("x")),
+        b.credentials(two, &host("X"))
+    );
+    assert_ne!(
+        b.credentials(one, &host("x")),
+        b.credentials(one, &host("y"))
+    );
+    assert!(b.key != backend("client").await.key);
+    let b = backend("off").await;
+    assert_eq!(b.credentials(one, &host("x")), None);
+    // Through the gateway each connection gets a new login.
+    let b = backend("connection").await;
+    let p = pool(Mode::Failover);
+    {
+        let mut p = p.lock().unwrap();
+        p.policy.disabled = vec!["b".into(), "c".into()];
+        p.workers[0].backend = Some(b);
+    }
+    let access = Access {
+        domains: true,
+        ..open()
+    };
+    let g = Arc::new(Gateway::new(p, access));
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        c.write_all(b"CONNECT example.onion:80 HTTP/1.1\r\nHost: example.onion:80\r\n\r\n")
+            .await
+            .unwrap();
+        let g = g.clone();
+        let (s, _) = server.accept().await.unwrap();
+        tokio::spawn(async move { g.serve(s).await });
+        let mut head = [0; 12];
+        c.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+    }
+    let users = users.lock().unwrap().clone();
+    assert_eq!(users.len(), 2);
+    assert!(users.iter().all(|u| u.starts_with("wirepivot-")));
+    assert_ne!(users[0], users[1]);
+}
