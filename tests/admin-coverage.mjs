@@ -62,7 +62,8 @@ page.on("console", (m) => {
   if (m.type() === "error" && !m.text().startsWith("Failed to load resource"))
     errors.push(m.text());
 });
-const click = (name) => page.getByRole("button", { name, exact: true }).click();
+const button = (name) => page.getByRole("button", { name, exact: true });
+const click = (name) => button(name).click();
 const visible = (text) => page.getByText(text).first().waitFor();
 // Inner tabs of the selected pool, picked by their label.
 const tab = (name) =>
@@ -106,7 +107,7 @@ const mullvadRelays = [
   })),
 ];
 let account, lastMullvad, mvError;
-let lastChange;
+let lastChange, lastExit;
 await page.route("**/*", async (route) => {
   const request = route.request();
   const path = new URL(request.url()).pathname;
@@ -166,7 +167,7 @@ await page.route("**/*", async (route) => {
         lastChange.action === "resume" ? "Ready" : "Draining";
   }
   if (path === "/api/exits") {
-    const { revision, change } = request.postDataJSON();
+    const { revision, change } = (lastExit = request.postDataJSON());
     assert.equal(revision, data.policy.revision);
     if (change.action === "remove")
       data.exits = data.exits.filter((e) => e.worker.id !== change.id);
@@ -178,6 +179,7 @@ await page.route("**/*", async (route) => {
         state: "Warming",
         health: "Warming",
         web_socks: socks,
+        isolate: change.exit?.isolate,
         has_credentials:
           !change.clear_credentials &&
           Boolean(
@@ -993,6 +995,70 @@ try {
   await click("Save exit");
   await visible("proxy.example.org:1080");
   assert.equal(data.exits[0].has_credentials, false);
+  await click("Remove");
+  await click("Confirm removal");
+  await visible("No exits configured");
+
+  // Proxies to overlay networks: presets, a dedicated pool and rule, isolation.
+  await click("Add exit");
+  await page
+    .getByLabel("Worker type")
+    .selectOption({ label: "External SOCKS5" });
+  const network = page.getByLabel("Network");
+  const socks = page.getByLabel("SOCKS address");
+  const exitId = page.getByLabel("Exit ID");
+  await network.selectOption({ label: "Tor" });
+  assert.equal(await socks.inputValue(), "127.0.0.1:9050");
+  assert.equal(await exitId.inputValue(), "tor");
+  assert.equal(
+    await page.getByLabel("Stream isolation").inputValue(),
+    "client",
+  );
+  await visible("Each client gets its own made-up SOCKS login");
+  await visible("The gateway refuses host names");
+  // Values a preset filled follow the next preset. Typed values stay.
+  await network.selectOption({ label: "I2P" });
+  assert.equal(await socks.inputValue(), "127.0.0.1:4447");
+  assert.equal(await exitId.inputValue(), "i2p");
+  await exitId.fill("eepsites");
+  await socks.fill("i2pd:4447");
+  await network.selectOption({ label: "FIPS" });
+  assert.equal(await socks.inputValue(), "i2pd:4447");
+  assert.equal(await exitId.inputValue(), "eepsites");
+  await network.selectOption({ label: "Other SOCKS5" });
+  await visible("joins the default route's pool");
+  const only = page.getByLabel("Use only for some destinations");
+  await only.check();
+  assert.ok(await button("Save exit").isDisabled());
+  await network.selectOption({ label: "I2P" });
+  assert.ok(await button("Save exit").isEnabled());
+  await click("Save exit");
+  await visible("Connections to *.i2p now use the I2P pool");
+  assert.deepEqual(lastExit.change.route, {
+    pool: "I2P",
+    hosts: ["*.i2p"],
+    probes: ["reg.i2p:80"],
+    rotation: { budget: 60, timeout: 30, interval: 60 },
+  });
+  await visible("Stream isolation");
+  data.allow_domains = true;
+  await page.clock.fastForward(5100);
+  await click("Add exit");
+  await page
+    .getByLabel("Worker type")
+    .selectOption({ label: "External SOCKS5" });
+  await network.selectOption({ label: "Tor" });
+  await socks.fill("tor:9050");
+  assert.equal(
+    await page.getByText("The gateway refuses host names").count(),
+    0,
+  );
+  await click("Save exit");
+  await visible("Per client");
+  assert.equal(lastExit.change.exit.isolate, "client");
+  await click("Remove");
+  await click("Confirm removal");
+  await visible("eepsites");
   await click("Remove");
   await click("Confirm removal");
   await visible("No exits configured");

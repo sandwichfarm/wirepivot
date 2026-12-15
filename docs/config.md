@@ -34,6 +34,8 @@ The combined pool supports up to 128 exits. Each needs a unique **id** of up to 
 
 A managed worker requires **wg_config** and a loopback SOCKS address. Wirepivot generates independent credentials in an owner-only temporary wrapper for each worker. For external SOCKS5 workers, omit **auth_file** to connect without authentication. Set it to an owner-only file containing `username:password` when the proxy requires authentication. Wirepivot only offers the configured method. Passwords must contain 12–255 printable ASCII characters without spaces. Proxy and admin secrets are separate.
 
+An external exit without `auth_file` may set **isolate** to `client`, `host` or `connection`. Wirepivot then sends each client, destination name or connection its own made-up SOCKS login, which Tor uses to keep them on separate circuits. The default is `off`. See [Tor, I2P and other networks](./networks.md).
+
 ## Tuning
 
 Time values are seconds. **min** and **max** also accept durations such as `"45s"`, `"10m"`, `"1h30m"` or `"2h"`. Set these keys under **[tuning]**.
@@ -117,7 +119,7 @@ to = "block"
 | --- | --- |
 | pools.name | 1–32 characters, unique. Up to 32 pools |
 | pools.policy | round_robin (default), random or failover |
-| pools.rotation | schedule, min, max, warm, interval, timeout, passes, failures, slow, select, spread and speed, with the same meaning and defaults as under [tuning] |
+| pools.rotation | schedule, min, max, warm, interval, timeout, passes, failures, slow, select, spread and speed, with the same meaning and defaults as under [tuning]. Also budget, the connect budget for this pool's connections, 1–120. Unset or 0 uses the gateway's |
 | pools.probes | Up to 8 `https://` URLs or `host:port` connect checks. Empty uses `probe_urls` |
 | pools.exits | Member exit IDs in priority order |
 | rules.name | 1–64 characters. Up to 64 rules |
@@ -127,4 +129,4 @@ to = "block"
 | rules.fallback | Use the default route when the target has no usable exit. Off (refuse) by default |
 | rules.off | Keep the rule but skip it |
 
-Connection limits (`total`, `limit`, `budget`, `idle`) and `degraded` stay gateway-wide.
+Connection limits (`total`, `limit`, `idle`) and `degraded` stay gateway-wide. A pool may set its own `budget` for slow networks such as Tor and I2P.

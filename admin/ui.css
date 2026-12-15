@@ -1381,6 +1381,22 @@ button.toggle[aria-checked="true"]:hover:enabled {
   margin: 0;
   accent-color: var(--blue);
 }
+.exit-editor .dedicate {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 4px;
+  border-top: 1px solid var(--rule);
+}
+.exit-editor .dedicate .clear-credentials {
+  font-weight: 600;
+}
+.exit-editor .dedicate .chips {
+  margin-top: 6px;
+}
+.exit-editor .dedicate .alert {
+  margin: 0;
+}
 .exit-editor textarea {
   font: 13px/1.5 var(--mono);
   resize: vertical;
