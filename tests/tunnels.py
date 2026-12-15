@@ -702,6 +702,21 @@ wg_config="{client}"
     edit("edit", exit=dict(remote, secret="other:example-other-credential"))
     assert request()["exits"][0]["has_credentials"]
     edit("edit", 422, exit=dict(remote, id="absent"))
+    # A proxy for a network's own names gets a pool and a rule in one revision.
+    onion = dict(remote, id="onion", socks=f"{HOST}:{port()}", isolate="client")
+    del onion["secret"]
+    edit("add", 422, exit=onion, route=dict(pool="Main", hosts=["*.onion"]))
+    edit("add", exit=onion, route=dict(pool="Tor", hosts=["*.onion"],
+                                       rotation=dict(budget=30, timeout=10, interval=20)))
+    policy = request()["policy"]
+    assert [p["name"] for p in policy["pools"]] == ["Main", "Tor"], policy
+    assert policy["pools"][0]["exits"] == ["external"]
+    assert policy["pools"][1]["rotation"]["budget"] == 30
+    assert policy["rules"][0]["to"] == {"pool": "Tor"}
+    assert policy["default_route"] == {"pool": "Main"}
+    isolation = {e["worker"]["id"]: e["isolate"] for e in request()["exits"]}
+    assert isolation == {"external": "off", "onion": "client"}, isolation
+    edit("remove", id="onion")
     managed = dict(id="tunnel", city="Paris", country="fr", managed=True,
                    socks=f"{HOST}:{port()}", secret=(tmp / "a.conf").read_text())
     edit("add", 422, exit=dict(managed, secret=""))
@@ -710,7 +725,9 @@ wg_config="{client}"
     edit("add", exit=managed)
     ready(1)
     assert once() == b"a"
-    request("policy", dict(request()["policy"], disabled=["external"]))
+    # Back to one implicit group, as the rest of this run expects.
+    request("policy", dict(request()["policy"], disabled=["external"],
+                           pools=[], rules=[], default_route="default"))
     assert "PrivateKey" not in json.dumps(request())
     # Editing other exits neither interrupts this session nor resets the tunnel.
     def tunnel():

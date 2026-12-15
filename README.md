@@ -1,6 +1,6 @@
 # wirepivot
 
-A self-hosted Rust gateway for [wireproxy](https://github.com/windtf/wireproxy). Point many clients at one SOCKS5 or HTTP CONNECT address. Each new TCP stream selects a healthy WireGuard exit. The four modes are round robin, failover, random and random time.
+A self-hosted Rust gateway for [wireproxy](https://github.com/windtf/wireproxy). Point many clients at one SOCKS5 or HTTP CONNECT address. Each new TCP stream selects a healthy exit: a WireGuard tunnel, or any SOCKS5 proxy such as Tor or I2P. The four modes are round robin, failover, random and random time.
 
 [Website](https://wirepivot.sandwich.farm/) · [Operator guide](https://wirepivot.sandwich.farm/docs/) · [Release downloads](https://github.com/sandwichfarm/wirepivot/releases)
 
@@ -20,7 +20,7 @@ target/release/wirepivot check /etc/wirepivot/gateway.toml
 target/release/wirepivot serve /etc/wirepivot/gateway.toml
 ```
 
-Wait for successful checks, then use a client such as `curl --proxy socks5h://127.0.0.1:1080 https://example.org/`. See [container usage](docs/docker.md) for a Compose network example. To send every TCP connection of a container through the gateway without proxy settings, add the [tunpivot sidecar](docs/tunpivot.md).
+Wait for successful checks, then use a client such as `curl --proxy socks5h://127.0.0.1:1080 https://example.org/`. See [container usage](docs/docker.md) for a Compose network example. To send every TCP connection of a container through the gateway without proxy settings, add the [tunpivot sidecar](docs/tunpivot.md). Exits can also be Tor, I2P or other SOCKS5 proxies, either in rotation or reserved for names such as `.onion` and `.i2p`. See [Tor, I2P and other networks](docs/networks.md).
 
 A failed exit stops receiving new streams once detected. Established TCP streams cannot migrate, and client software must reconnect if the original route breaks. All-down means refusal. There is no direct-to-target fallback. UDP and ordinary HTTP forwarding are unsupported.
 

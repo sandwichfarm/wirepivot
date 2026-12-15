@@ -72,6 +72,20 @@ pub struct Exit {
     pub city: String,
     #[serde(default)]
     pub country: String,
+    #[serde(default)]
+    pub isolate: Isolate,
+}
+// Send each group of streams to an external SOCKS5 exit with its own made-up
+// username and password. Tor keeps streams with different credentials on
+// different circuits, so this separates clients, sites or connections there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Isolate {
+    #[default]
+    Off,
+    Client,
+    Host,
+    Connection,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,7 +138,7 @@ pub struct Tuning {
     #[serde(skip_serializing_if = "unset")]
     pub speed: Speed,
 }
-fn unset<T: Default + PartialEq>(value: &T) -> bool {
+pub(crate) fn unset<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 // What a strategy prefers among the exits it may use.
@@ -235,6 +249,10 @@ pub struct Rotation {
     pub passes: u64,
     pub failures: u64,
     pub slow: u64,
+    // Connect time limit in seconds for this pool's streams. 0 uses the
+    // gateway's budget. Overlay networks such as Tor and I2P need longer.
+    #[serde(skip_serializing_if = "unset")]
+    pub budget: u64,
     #[serde(skip_serializing_if = "unset")]
     pub select: Select,
     #[serde(skip_serializing_if = "unset")]
@@ -244,7 +262,11 @@ pub struct Rotation {
 }
 impl Default for Rotation {
     fn default() -> Self {
-        let t = Tuning::default();
+        Self::from(&Tuning::default())
+    }
+}
+impl From<&Tuning> for Rotation {
+    fn from(t: &Tuning) -> Self {
         Self {
             schedule: t.schedule,
             min: t.min,
@@ -255,9 +277,10 @@ impl Default for Rotation {
             passes: t.passes,
             failures: t.failures,
             slow: t.slow,
+            budget: 0,
             select: t.select,
             spread: t.spread,
-            speed: t.speed,
+            speed: t.speed.clone(),
         }
     }
 }
@@ -277,6 +300,11 @@ impl Rotation {
             select: self.select,
             spread: self.spread,
             speed: self.speed.clone(),
+            budget: if self.budget > 0 {
+                self.budget
+            } else {
+                base.budget
+            },
             ..base.clone()
         }
     }
@@ -319,6 +347,76 @@ pub struct Rule {
     // Use the default route when the target has no usable exit. Off refuses.
     #[serde(default)]
     pub fallback: bool,
+}
+// Send some destinations to one new exit: put it in its own pool and add a rule
+// for those hosts, in the same revision. Used for proxies to networks with their
+// own names, such as .onion, so the exit never joins general rotation.
+#[derive(Clone, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Dedicate {
+    pub pool: String,
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub rotation: Option<Rotation>,
+}
+// The pool that keeps every other exit when the first pool is a dedicated one.
+pub const MAIN_POOL: &str = "Main";
+impl Dedicate {
+    pub fn apply(self, policy: &mut Policy, id: &str) -> Result<()> {
+        ensure!(
+            (1..=16).contains(&self.hosts.len()) && self.pool != MAIN_POOL,
+            "invalid dedicated route"
+        );
+        if policy.pools.is_empty() {
+            // Keep today's routing for everything else in a pool of its own.
+            policy.pools.push(PoolDef {
+                name: MAIN_POOL.to_owned(),
+                policy: policy.policy,
+                rotation: Rotation::from(&policy.tuning),
+                probes: vec![],
+                exits: policy.order.iter().filter(|e| *e != id).cloned().collect(),
+            });
+            policy.default_route = Route::Pool(MAIN_POOL.to_owned());
+        }
+        if let Some(pool) = policy.pools.iter_mut().find(|p| p.name == self.pool) {
+            pool.exits.push(id.to_owned());
+        } else {
+            let rotation = self
+                .rotation
+                .unwrap_or_else(|| Rotation::from(&policy.tuning));
+            policy.pools.push(PoolDef {
+                name: self.pool.clone(),
+                policy: Mode::Failover,
+                rotation,
+                probes: self.probes,
+                exits: vec![id.to_owned()],
+            });
+        }
+        let to = Route::Pool(self.pool.clone());
+        if !policy
+            .rules
+            .iter()
+            .any(|r| r.to == to && r.hosts == self.hosts)
+        {
+            // First, so a broader rule further down never takes these names.
+            policy.rules.insert(
+                0,
+                Rule {
+                    name: self.pool,
+                    off: false,
+                    hosts: self.hosts,
+                    ports: vec![],
+                    clients: vec![],
+                    countries: vec![],
+                    to,
+                    fallback: false,
+                },
+            );
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -669,6 +767,10 @@ impl Settings {
                     && !e.socks.contains('@')
                     && addresses.insert(e.socks.to_ascii_lowercase()),
                 "bad or duplicate SOCKS address"
+            );
+            ensure!(
+                e.isolate == Isolate::Off || (e.wg_config.is_none() && e.auth_file.is_none()),
+                "isolation needs an external exit without credentials"
             );
             if let Some(path) = &e.wg_config {
                 ensure!(

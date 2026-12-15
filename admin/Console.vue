@@ -215,8 +215,10 @@ const exits = computed(() =>
       mullvad_device,
       handover,
       continent,
+      isolate,
     }) => ({
       continent,
+      isolate: isolate || "off",
       has_credentials,
       mullvad_device,
       handover,
@@ -303,6 +305,7 @@ function unpack(p, list) {
       policy: modes.indexOf(pool.policy),
       select: "order",
       spread: "country",
+      budget: 0,
       ...pool.rotation,
       speed: readSpeed(pool.rotation.speed),
       min: format(pool.rotation.min),
@@ -332,7 +335,7 @@ function pack() {
       name: p.name,
       policy: modes[p.policy],
       rotation: {
-        ...pick(p, [...own, "select", "spread"]),
+        ...pick(p, [...own, "select", "spread", "budget"]),
         speed: speedOf(p),
         min: parse(p.min),
         max: parse(p.max),
@@ -364,6 +367,41 @@ async function saveEndpoint() {
     await sync();
   }
 }
+// Proxies to networks with names of their own. A preset fills the usual local
+// address and a rule for the network's names, and everything stays editable.
+const networks = {
+  other: { label: "Other SOCKS5", socks: "", pool: "", hosts: [], probes: [] },
+  tor: {
+    label: "Tor",
+    socks: "127.0.0.1:9050",
+    pool: "Tor",
+    hosts: ["*.onion"],
+    probes: [],
+    isolate: "client",
+  },
+  i2p: {
+    label: "I2P",
+    socks: "127.0.0.1:4447",
+    pool: "I2P",
+    hosts: ["*.i2p"],
+    probes: ["reg.i2p:80"],
+  },
+  fips: {
+    label: "FIPS",
+    socks: "",
+    pool: "FIPS",
+    hosts: ["*.fips"],
+    probes: [],
+  },
+};
+// Overlay networks connect slowly. A dedicated pool waits longer than the gateway.
+const overlay = { budget: 60, timeout: 30, interval: 60 };
+const isolations = {
+  off: "Off",
+  client: "Per client",
+  host: "Per destination",
+  connection: "Per connection",
+};
 function editExit(
   action,
   source = {
@@ -372,33 +410,64 @@ function editExit(
     country: "",
     managed: snapshot.value.wireproxy,
     web_socks: "",
+    isolate: "off",
   },
 ) {
   go("Exits");
   editor.value = {
     action,
     clearCredentials: false,
+    network: "other",
+    dedicated: false,
+    pool: "",
+    hosts: [],
+    probes: [],
     exit: {
       id: source.id,
       city: source.city,
       country: source.country,
       managed: source.managed,
       socks: source.web_socks,
+      isolate: source.isolate,
       secret: "",
     },
   };
 }
+// Values the previous preset filled are replaced. Typed ones stay.
+function preset(key) {
+  const x = editor.value;
+  const [was, next] = [networks[x.network], networks[key]];
+  if ([was.socks, ""].includes(x.exit.socks)) x.exit.socks = next.socks;
+  if ([was.pool.toLowerCase(), ""].includes(x.exit.id))
+    x.exit.id = next.pool.toLowerCase();
+  Object.assign(x, {
+    network: key,
+    dedicated: next.hosts.length > 0,
+    pool: next.pool,
+    hosts: [...next.hosts],
+    probes: [...next.probes],
+  });
+  x.exit.isolate = next.isolate || "off";
+}
 async function applyExit() {
-  const { action, exit } = editor.value;
+  const { action, exit, dedicated, pool, hosts, probes } = editor.value;
   const change =
     action === "remove" ? { action, id: exit.id } : { action, exit };
   if (editor.value.clearCredentials) change.clear_credentials = true;
+  const route = action === "add" && !exit.managed && dedicated;
+  if (route) change.route = { pool, hosts, probes, rotation: overlay };
   if (await sync("exits", { revision: rev.value, change })) {
     selected.value = Math.max(
       0,
       exits.value.findIndex((e) => e.id === exit.id),
     );
-    notice.value = "Exit pool updated. Changed exits are restarting.";
+    notice.value = route
+      ? "Proxy added. Connections to " +
+        hosts.join(", ") +
+        " now use the " +
+        pool +
+        " pool."
+      : "Exit pool updated. Changed exits are restarting.";
   }
 }
 // Upload: read WireGuard profiles in the browser, guess where each exit is,
@@ -610,6 +679,7 @@ async function setPlace(value) {
     country: e.cc,
     managed: e.managed,
     socks: e.web_socks,
+    isolate: e.isolate,
     secret: "",
     [field]: value,
   };
@@ -659,7 +729,7 @@ async function request(path, data) {
     throw Error(
       data.change.action === "import"
         ? "The gateway refused the import. A profile may already be in the pool with the same key and peer, or a SOCKS address may be taken."
-        : "Check the exit ID, SOCKS address and credentials or profile. IDs and addresses must be unique, and so must each WireGuard key and peer pair.",
+        : "Check the exit ID, SOCKS address and credentials or profile. IDs and addresses must be unique, and so must each WireGuard key and peer pair. Isolation works only without credentials.",
     );
   if (path === "route" && r.status === 422)
     throw Error(
@@ -867,7 +937,8 @@ const poolLines = (p) => [
       p.failures,
       p.slow || "off",
     ].join("/") +
-    (p.probes.length ? " · " + p.probes.join(", ") : ""),
+    (p.probes.length ? " · " + p.probes.join(", ") : "") +
+    (p.budget ? " · connect " + p.budget + "s" : ""),
   p.order.map((i) => exits.value[i].id).join(", ") || "No exits",
 ];
 const routeName = (to) =>
@@ -1129,6 +1200,7 @@ function newPool() {
   d.pools.push({
     name,
     ...clone(pick(d, keys)),
+    budget: 0,
     probes: [],
     order: d.pools.length ? [] : [...d.order],
   });
@@ -2179,6 +2251,9 @@ async function copy() {
                   @change="
                     editor.exit.secret = '';
                     editor.exit.socks = '';
+                    editor.exit.isolate = 'off';
+                    editor.network = 'other';
+                    editor.dedicated = false;
                   "
                 >
                   <option :value="true" :disabled="!snapshot.wireproxy">
@@ -2187,6 +2262,25 @@ async function copy() {
                   <option :value="false">External SOCKS5</option>
                 </select></label
               >
+              <template v-if="!editor.exit.managed">
+                <label v-if="editor.action === 'add'"
+                  >Network<select
+                    :value="editor.network"
+                    @change="preset($event.target.value)"
+                  >
+                    <option v-for="(n, k) in networks" :value="k">
+                      {{ n.label }}
+                    </option>
+                  </select></label
+                >
+                <label
+                  >Stream isolation<select v-model="editor.exit.isolate">
+                    <option v-for="(label, k) in isolations" :value="k">
+                      {{ label }}
+                    </option>
+                  </select></label
+                >
+              </template>
               <label
                 >City <small>Optional</small
                 ><input
@@ -2277,6 +2371,75 @@ async function copy() {
             <p v-if="editor.action === 'edit' && editor.exit.managed">
               Leave the profile blank to keep the current one.
             </p>
+            <p v-if="editor.exit.isolate !== 'off'" class="sub">
+              Each {{ isolations[editor.exit.isolate].slice(4) }} gets its own
+              made-up SOCKS login. Tor keeps streams with different logins on
+              different circuits.
+            </p>
+            <div
+              class="dedicate"
+              v-if="editor.action === 'add' && !editor.exit.managed"
+            >
+              <label class="clear-credentials"
+                ><input type="checkbox" v-model="editor.dedicated" />Use only
+                for some destinations</label
+              >
+              <small v-if="!editor.dedicated"
+                >The exit joins the default route's pool and takes general
+                traffic, like any other exit.{{
+                  editor.network === "other"
+                    ? ""
+                    : " Tor and I2P connect slowly: give that pool a connect budget and probe timeout of 30 s or more under Pools."
+                }}</small
+              >
+              <template v-else>
+                <small
+                  >The exit gets a pool of its own, and a rule at the top sends
+                  these destinations there. When the pool is down they are
+                  refused, never sent elsewhere.{{
+                    snapshot.policy.pools?.length
+                      ? ""
+                      : " Your other exits move to a new pool named Main, which becomes the default route."
+                  }}</small
+                >
+                <div class="inputs">
+                  <label
+                    >Pool<input
+                      v-model.trim="editor.pool"
+                      required
+                      maxlength="32"
+                      placeholder="Tor"
+                  /></label>
+                  <label class="full"
+                    >Destinations<Chips
+                      v-model="editor.hosts"
+                      :max="16"
+                      lower
+                      label="Destinations"
+                      placeholder="*.onion"
+                  /></label>
+                  <label class="full"
+                    >Health checks <small>Optional</small
+                    ><Chips
+                      v-model="editor.probes"
+                      :max="8"
+                      label="Health check targets"
+                      placeholder="host:port or https:// URL"
+                  /></label>
+                </div>
+                <small
+                  >Leave health checks empty to use the gateway's HTTPS probes.
+                  Add a <code>host:port</code> inside the network when the proxy
+                  can't reach the public internet. A new pool allows
+                  {{ overlay.budget }} s to connect and {{ overlay.timeout }} s
+                  per check. Change them under Pools.</small
+                >
+                <div class="alert error" v-if="!snapshot.allow_domains">
+                  <AlertTriangle />The gateway refuses host names, so this rule
+                  can't match. Set allow_domains = true in its configuration.
+                </div>
+              </template>
+            </div>
           </template>
           <div class="alert">
             <Info />Saving restarts only this exit. Its streams drain up to the
@@ -2293,7 +2456,12 @@ async function copy() {
               Cancel
             </button>
             <button
-              :disabled="checking"
+              :disabled="
+                checking ||
+                (editor.dedicated &&
+                  !editor.exit.managed &&
+                  !editor.hosts.length)
+              "
               :class="editor.action === 'remove' ? 'remove-exit' : 'primary'"
             >
               {{ editor.action === "remove" ? "Confirm removal" : "Save exit" }}
@@ -2439,6 +2607,11 @@ async function copy() {
                 <div>
                   Worker<strong>{{
                     focus.managed ? "Managed" : "External"
+                  }}</strong>
+                </div>
+                <div v-if="!focus.managed">
+                  Stream isolation<strong>{{
+                    isolations[focus.isolate]
                   }}</strong>
                 </div>
               </div>
@@ -3052,6 +3225,19 @@ async function copy() {
                       :min="optional.includes(k) ? 0 : 1"
                       v-model.number="cur[k]"
                     />{{ units[k] || "" }}</span
+                  ></label
+                >
+                <label
+                  >Connect budget<span
+                    ><input
+                      type="number"
+                      min="0"
+                      max="120"
+                      v-model.number="cur.budget"
+                    />s</span
+                  ><small
+                    >0 uses the gateway's {{ draft.budget }} s. Tor and I2P need
+                    longer.</small
                   ></label
                 >
               </div>

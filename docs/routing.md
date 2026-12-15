@@ -71,4 +71,4 @@ When a rule's pool or exit has no usable exit, the connection is refused. Set `f
 
 Each pool keeps its own round-robin position and failover active exit. A country filter borrows exits without moving the pool's active one. A pool's warm limit counts its own members only. An exit that a rule targets directly stays warm while that rule is on, and a session pinned to one exit is never closed by a schedule. A connect retry stays within the rule's target.
 
-Pool probe targets replace the gateway's `probe_urls` for that pool's exits. An `https://` URL must return 204, as the gateway probes do. A `host:port` target passes when the exit opens a connection to it. Use these for I2P or mesh exits that cannot reach clearnet probe URLs.
+Pool probe targets replace the gateway's `probe_urls` for that pool's exits. An `https://` URL must return 204, as the gateway probes do. A `host:port` target passes when the exit opens a connection to it. Use these for I2P or mesh exits that cannot reach clearnet probe URLs. A pool's connect budget replaces the gateway's `budget` for connections sent to it, for networks that connect slowly. See [Tor, I2P and other networks](./networks.md).

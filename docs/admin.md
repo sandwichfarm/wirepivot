@@ -31,7 +31,7 @@ A container sees its own interfaces. It cannot reliably infer the host’s LAN a
 When the console is enabled, **Exits → Add exit** is available by default. You can start with an empty pool. The gateway refuses proxy requests until an exit passes its health checks.
 
 - For WireGuard, configure the trusted `wireproxy` executable at startup. Choose a unique loopback address and port and paste one complete profile. Include numeric tunnel DNS, a single peer and a default route.
-- For an external SOCKS5 worker, enter its address. Leave credentials blank for a proxy that accepts unauthenticated connections. Otherwise enter `username:password` with a password of 12–255 printable ASCII characters without spaces.
+- For an external SOCKS5 worker, enter its address. Pick a **Network** preset for Tor, I2P or FIPS to fill the usual address and send that network's names, such as `*.onion`, to a pool of their own. See [Tor, I2P and other networks](./networks.md). Leave credentials blank for a proxy that accepts unauthenticated connections. Otherwise enter `username:password` with a password of 12–255 printable ASCII characters without spaces.
 - Exits from TOML or `WIREPIVOT_EXITS` appear as **Startup**. Change their definitions at the source. You can edit or remove **Admin** exits here. Leave the secret blank when editing to keep it. Select **Remove saved credentials** to switch to unauthenticated SOCKS5. When changing the address of an authenticated worker, enter fresh credentials or explicitly remove them.
 
 ### Import WireGuard profiles

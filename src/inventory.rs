@@ -1,7 +1,7 @@
 //! An inventory is prepared and checked in isolation before it replaces a live pool.
 use crate::{
     clients::{self, Label},
-    config::{self, Exit, Policy, Route, Settings},
+    config::{self, Dedicate, Exit, Isolate, Policy, Route, Settings},
     gateway::Gateway,
     pool::{Pool, Worker},
     protocol::Access,
@@ -29,6 +29,9 @@ pub struct Definition {
     pub country: String,
     pub socks: String,
     pub managed: bool,
+    // Left out while off, so older releases still load the file.
+    #[serde(default, skip_serializing_if = "config::unset")]
+    pub isolate: Isolate,
     // Profile contents or username:password. Never serialize this type to the API.
     #[serde(default)]
     pub secret: String,
@@ -39,6 +42,9 @@ pub struct Definition {
 pub enum Edit {
     Add {
         exit: Definition,
+        // Give the new exit its own pool and a rule for these hosts.
+        #[serde(default)]
+        route: Option<Box<Dedicate>>,
     },
     Edit {
         exit: Definition,
@@ -55,9 +61,16 @@ pub enum Edit {
 }
 
 impl Edit {
+    // The dedicated route of an added exit, with the exit's ID.
+    pub fn dedicate(&mut self) -> Option<(Dedicate, String)> {
+        match self {
+            Self::Add { exit, route } => route.take().map(|r| (*r, exit.id.clone())),
+            _ => None,
+        }
+    }
     pub fn apply(self, mut entries: Vec<Definition>) -> Result<Vec<Definition>> {
         match self {
-            Self::Add { exit } => entries.push(exit),
+            Self::Add { exit, .. } => entries.push(exit),
             Self::Edit {
                 mut exit,
                 clear_credentials,
@@ -293,6 +306,7 @@ impl Inventory {
                     socks: entry.socks.clone(),
                     wg_config,
                     auth_file,
+                    isolate: entry.isolate,
                 });
             }
         }

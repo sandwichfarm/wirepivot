@@ -69,7 +69,7 @@ impl Control {
             .unwrap()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
-    async fn edit(&self, revision: u64, edit: Edit) -> Api {
+    async fn edit(&self, revision: u64, mut edit: Edit) -> Api {
         let _guard = self.write.lock().await;
         if !self.cfg.admin.as_ref().unwrap().web_exits {
             return Err(StatusCode::FORBIDDEN);
@@ -80,6 +80,11 @@ impl Control {
             return Err(StatusCode::CONFLICT);
         }
         policy.revision = revision.checked_add(1).ok_or(StatusCode::CONFLICT)?;
+        if let Some((route, id)) = edit.dedicate() {
+            route
+                .apply(&mut policy, &id)
+                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        }
         let mut data = current.saved(policy);
         data.web_exits = edit
             .apply(data.web_exits)
@@ -234,13 +239,14 @@ async fn status(State(app): State<App>) -> Json<Value> {
                 "continent":crate::places::continent(&w.country),
                 "web_socks":entry.map(|e| &e.socks),
                 "has_credentials":entry.is_some_and(|e| !e.managed && !e.secret.is_empty()),
+                "isolate":w.backend.as_ref().map(|b| b.isolate),
                 "mullvad_device":entry.and_then(|e| device(&e.id)),
             })
         })
         .collect();
     Json(json!({
         "web_exits":enabled, "wireproxy":app.cfg.wireproxy.is_some(),
-        "mullvad":app.mullvad.is_some(),
+        "mullvad":app.mullvad.is_some(), "allow_domains":app.cfg.allow_domains,
         "endpoint":effective, "listen":listen, "loopback":listen.ip().to_canonical().is_loopback(),
         "local_ips":ips, "automatic_endpoint":automatic, "client_endpoint":custom,
         "policy":p.policy,"exits":workers,"events":p.events,"samples":p.samples,
@@ -423,6 +429,7 @@ async fn import_mullvad(app: App, data: MullvadImport) -> Api {
                 country: p.country,
                 socks: String::new(),
                 managed: true,
+                isolate: Default::default(),
             })
         })
         .collect::<Result<Vec<_>>>();
