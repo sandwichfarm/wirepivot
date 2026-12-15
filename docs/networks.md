@@ -2,7 +2,7 @@
 
 An exit doesn't have to be a VPN. Any SOCKS5 proxy can be an external exit, including the SOCKS port of a Tor client, an I2P router or a SOCKS server on a mesh node. Use one in either of two ways:
 
-- **As an exit.** It joins the default route's pool and takes general traffic like any other exit. Tor exit relays and I2P outproxies reach the public internet, so this works for clearnet destinations.
+- **As an exit.** It joins the default route's pool and takes general traffic like any other exit. Tor exit relays and I2P outproxies reach the public internet, so this works for clearnet destinations. See [Tor as an exit](#tor-as-an-exit) for the timing it needs.
 - **For a network's own names.** Networks such as Tor, I2P and FIPS have names of their own: `.onion`, `.i2p` and `.fips`. A [rule](./routing.md#rules-and-pools) sends those names to a pool of proxies for that network, and the proxies take no other traffic.
 
 ```text
@@ -21,7 +21,7 @@ In the console, open **Exits → Add exit**, choose **External SOCKS5** and pick
 | --- | --- | --- | --- |
 | Tor | `127.0.0.1:9050` | `*.onion` | The gateway's HTTPS probes, which Tor reaches through an exit relay |
 | I2P | `127.0.0.1:4447` | `*.i2p` | `reg.i2p:80`, a site inside I2P |
-| FIPS | `127.0.0.1:1080` | `*.fips` | Add a `host:port` of a FIPS node you can reach |
+| FIPS | Your SOCKS server on a FIPS node, see [below](#fips) | `*.fips` | Add a `host:port` of a FIPS node you can reach |
 | Other SOCKS5 | | | |
 
 With **Use only for some destinations** on, saving does three things in one revision:
@@ -36,6 +36,12 @@ The same setup in TOML:
 
 ```toml
 allow_domains = true
+default_route = { pool = "Main" }
+
+[[exits]]
+id = "vpn"
+socks = "127.0.0.1:12001"
+wg_config = "/etc/wirepivot/vpn.conf"
 
 [[exits]]
 id = "tor"
@@ -45,6 +51,10 @@ isolate = "client"
 [[exits]]
 id = "i2p"
 socks = "i2pd:4447"
+
+[[pools]]
+name = "Main"
+exits = ["vpn"]
 
 [[pools]]
 name = "Tor"
@@ -70,7 +80,11 @@ hosts = ["*.i2p"]
 to = { pool = "I2P" }
 ```
 
-With pools, every exit belongs to one, so add a pool for your other exits too and set `default_route`.
+With pools, every exit belongs to one pool. Your other exits need a pool too, here **Main**, which the default route uses.
+
+## Tor as an exit
+
+A Tor client can carry general traffic. Each new circuit takes from under a second to more than 10 s to build, and stream isolation builds more of them. The gateway defaults of 2 s per health check and 4 s to connect are set for VPN exits, and with them a Tor exit keeps failing its checks. Put Tor exits in a pool with longer limits, such as a 60 s connect budget, 30 s check timeout and 60 s interval, and make that pool the default route or the target of a rule. With these limits, a test sent 12 fresh connections through a Tor exit with per-connection isolation. 11 succeeded, most within 2 s. The other failed at the Tor exit relay.
 
 ## Separate Tor circuits
 
@@ -113,4 +127,12 @@ Bind the SOCKS ports only on that private network. An I2P router needs several m
 
 ## What was checked
 
-These ran end to end on a workstation through the gateway: Tor 0.4.9 as a clearnet exit with per-connection isolation (a different exit relay for each connection), onion services through a dedicated Tor pool, and `reg.i2p` through a dedicated i2pd 3.0 pool over SOCKS5 and HTTP CONNECT. While a pool was still recovering, its names were refused and did not reach the clearnet exit.
+These ran end to end on a workstation through the gateway:
+
+- Tor 0.4.9 as a clearnet exit with per-connection isolation, which gave a different exit relay for each connection. With the gateway's default limits it failed its checks. With the longer pool limits above, 11 of 12 connections succeeded.
+- Onion services through a dedicated Tor pool. A first connection that took 13 s succeeded with the pool's 60 s budget. The gateway's default cut the same kind of connection at 2 s.
+- `reg.i2p` through a dedicated i2pd 3.0 pool, over SOCKS5 and HTTP CONNECT.
+- While a pool was still recovering, its names were refused and did not reach the clearnet exit.
+- The Tor and i2pd services in the Compose example above, reached from another container on the same network.
+
+FIPS has not been tested.

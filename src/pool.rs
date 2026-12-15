@@ -931,6 +931,8 @@ pub struct Lease {
     pub generation: u64,
     pub backend: Option<Arc<Backend>>,
     pub lifetime: Option<Duration>,
+    // Seconds to set up the upstream connection, from the exit's pool.
+    pub budget: u64,
     // Taken from a worker's standby, so it counts against that worker.
     standby: bool,
     pool: Shared,
@@ -946,6 +948,7 @@ impl Lease {
         let index = p.choose(skip, way)?;
         p.active += 1;
         let lifetime = p.lifetime(index, way);
+        let budget = p.tuning(index).budget;
         let standby = p.standby(index).cloned();
         let w = &mut p.workers[index];
         w.count += 1;
@@ -957,6 +960,7 @@ impl Lease {
             generation: w.generation,
             backend,
             lifetime,
+            budget,
             standby: from_standby,
             pool: pool.clone(),
         })

@@ -388,7 +388,7 @@ const networks = {
   },
   fips: {
     label: "FIPS",
-    socks: "127.0.0.1:1080",
+    socks: "",
     pool: "FIPS",
     hosts: ["*.fips"],
     probes: [],
@@ -679,6 +679,7 @@ async function setPlace(value) {
     country: e.cc,
     managed: e.managed,
     socks: e.web_socks,
+    isolate: e.isolate,
     secret: "",
     [field]: value,
   };
@@ -936,7 +937,8 @@ const poolLines = (p) => [
       p.failures,
       p.slow || "off",
     ].join("/") +
-    (p.probes.length ? " · " + p.probes.join(", ") : ""),
+    (p.probes.length ? " · " + p.probes.join(", ") : "") +
+    (p.budget ? " · connect " + p.budget + "s" : ""),
   p.order.map((i) => exits.value[i].id).join(", ") || "No exits",
 ];
 const routeName = (to) =>
@@ -1198,6 +1200,7 @@ function newPool() {
   d.pools.push({
     name,
     ...clone(pick(d, keys)),
+    budget: 0,
     probes: [],
     order: d.pools.length ? [] : [...d.order],
   });
@@ -2383,13 +2386,21 @@ async function copy() {
               >
               <small v-if="!editor.dedicated"
                 >The exit joins the default route's pool and takes general
-                traffic, like any other exit.</small
+                traffic, like any other exit.{{
+                  editor.network === "other"
+                    ? ""
+                    : " Tor and I2P connect slowly: give that pool a connect budget and probe timeout of 30 s or more under Pools."
+                }}</small
               >
               <template v-else>
                 <small
                   >The exit gets a pool of its own, and a rule at the top sends
                   these destinations there. When the pool is down they are
-                  refused, never sent elsewhere.</small
+                  refused, never sent elsewhere.{{
+                    snapshot.policy.pools?.length
+                      ? ""
+                      : " Your other exits move to a new pool named Main, which becomes the default route."
+                  }}</small
                 >
                 <div class="inputs">
                   <label

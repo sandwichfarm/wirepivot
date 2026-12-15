@@ -1,6 +1,6 @@
 # wirepivot
 
-A self-hosted Rust gateway for [wireproxy](https://github.com/windtf/wireproxy). Point many clients at one SOCKS5 or HTTP CONNECT address. Each new TCP stream selects a healthy WireGuard exit. The four modes are round robin, failover, random and random time.
+A self-hosted Rust gateway for [wireproxy](https://github.com/windtf/wireproxy). Point many clients at one SOCKS5 or HTTP CONNECT address. Each new TCP stream selects a healthy exit: a WireGuard tunnel, or any SOCKS5 proxy such as Tor or I2P. The four modes are round robin, failover, random and random time.
 
 [Website](https://wirepivot.sandwich.farm/) · [Operator guide](https://wirepivot.sandwich.farm/docs/) · [Release downloads](https://github.com/sandwichfarm/wirepivot/releases)
 

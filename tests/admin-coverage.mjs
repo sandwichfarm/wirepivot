@@ -686,8 +686,14 @@ try {
   await click("Add a rule for 10.20.0.9");
   assert.equal(await ruleName.inputValue(), "phone");
   await click("Cancel");
+  // A pool's own connect budget shows in the review and is saved.
+  await click("Pools");
+  await page.locator("button", { hasText: "Tor exits" }).first().click();
+  await tab("Health checks");
+  await page.getByLabel("Connect budget").fill("45");
   await click("Review changes");
   await visible("laptop (10.20.0.31)");
+  await visible("connect 45s");
   for (const t of [
     "New pool Clearnet",
     "New pool Tor exits",
@@ -710,6 +716,8 @@ try {
   assert.deepEqual(data.policy.default_route, { pool: "Clearnet" });
   assert.deepEqual(data.policy.rules[0].to, { pool: "Tor exits" });
   assert.equal(data.policy.pools[1].rotation.min, 300);
+  assert.equal(data.policy.pools[1].rotation.budget, 45);
+  assert.equal(data.policy.pools[0].rotation.budget, 0);
   await visible("Exits by pool");
   await visible("3 pools · 2 rules");
   await visible("Unused");
@@ -1000,6 +1008,12 @@ try {
   await visible("No exits configured");
 
   // Proxies to overlay networks: presets, a dedicated pool and rule, isolation.
+  Object.assign(data.policy, {
+    pools: [],
+    rules: [],
+    default_route: "default",
+  });
+  await page.clock.fastForward(5100);
   await click("Add exit");
   await page
     .getByLabel("Worker type")
@@ -1015,6 +1029,10 @@ try {
     "client",
   );
   await visible("Each client gets its own made-up SOCKS login");
+  await visible("move to a new pool named Main");
+  await page.getByLabel("Use only for some destinations").uncheck();
+  await visible("Tor and I2P connect slowly");
+  await page.getByLabel("Use only for some destinations").check();
   await visible("The gateway refuses host names");
   // Values a preset filled follow the next preset. Typed values stay.
   await network.selectOption({ label: "I2P" });
@@ -1041,6 +1059,22 @@ try {
     rotation: { budget: 60, timeout: 30, interval: 60 },
   });
   await visible("Stream isolation");
+  // The city and country editor keeps the exit's isolation.
+  await page.getByRole("button", { name: "Change city" }).click();
+  await page.keyboard.type("Lyon");
+  await page.keyboard.press("Enter");
+  await visible("City updated");
+  assert.equal(lastExit.change.exit.isolate, "off");
+  // The gateway made a pool for the proxy, so the next one says nothing of Main.
+  data.policy.pools = [
+    {
+      name: "I2P",
+      policy: "failover",
+      rotation: { ...data.policy.tuning, budget: 60 },
+      probes: ["reg.i2p:80"],
+      exits: [],
+    },
+  ];
   data.allow_domains = true;
   await page.clock.fastForward(5100);
   await click("Add exit");
@@ -1053,8 +1087,17 @@ try {
     await page.getByText("The gateway refuses host names").count(),
     0,
   );
+  assert.equal(
+    await page.getByText("move to a new pool named Main").count(),
+    0,
+  );
   await click("Save exit");
   await visible("Per client");
+  assert.equal(lastExit.change.exit.isolate, "client");
+  await page.getByRole("button", { name: "Change city" }).click();
+  await page.keyboard.type("Oslo");
+  await page.keyboard.press("Enter");
+  await visible("City updated");
   assert.equal(lastExit.change.exit.isolate, "client");
   await click("Remove");
   await click("Confirm removal");

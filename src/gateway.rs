@@ -69,7 +69,7 @@ impl Gateway {
             };
             let i = lease.index;
             let exit = lease.backend.clone().expect("routable exits have a worker");
-            let budget = self.pool.lock().unwrap().tuning(i).budget;
+            let budget = lease.budget;
             let deadline = *deadline.get_or_insert(Instant::now() + Duration::from_secs(budget));
             let until = deadline.min(Instant::now() + Duration::from_millis(budget * 500));
             let auth = exit.credentials(peer, &req.target);
