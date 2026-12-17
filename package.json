@@ -1,6 +1,7 @@
 {
   "name": "wirepivot",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "admin": "vite build admin",
