@@ -3,6 +3,7 @@ name = "wirepivot"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "SOCKS5 and HTTP CONNECT gateway for a pool of warm wireproxy exits"
 
 [dependencies]
